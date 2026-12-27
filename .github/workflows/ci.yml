@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos-build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17+
+        run: brew install zig && zig version
+
+      - name: Build standalone lattice binary
+        run: make
+
+      - name: Verify zero external dynamic libraries
+        run: |
+          otool -L ./lattice
+          if otool -L ./lattice | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: External non-system library linked!"
+            exit 1
+          fi
+
+      - name: Run Zig unit tests
+        run: make test
+
+      - name: Verify VQ4D-u8 quantizer self-test (FWHT + AoSoA16 + SQNR)
+        run: |
+          python3 -m pip install --quiet numpy
+          python3 scripts/quantize_vq4d.py --self-test

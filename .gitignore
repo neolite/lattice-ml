@@ -1,0 +1,22 @@
+# Build outputs
+lattice
+*.o
+*.a
+*.exe
+!dist/cuda/*.exe
+!dist/cuda/lattice_cuda_*
+!dist/cuda/bench_vq4d_cuda_sm89
+
+# Models & local caches
+models/
+*.safetensors
+*.vq4d
+*.signs
+*.basalt
+*.gguf
+
+# Python / OS
+__pycache__/
+*.pyc
+.venv*/
+.DS_Store
