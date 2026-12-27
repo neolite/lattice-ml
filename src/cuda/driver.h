@@ -28,6 +28,7 @@ typedef struct CUfunc_st *Kernel;
  F(cuCtxDestroy_v2, Context) \
  F(cuMemGetInfo_v2, size_t *, size_t *) \
  F(cuMemAlloc_v2, DevPtr *, size_t) \
+ F(cuMemsetD8_v2, DevPtr, unsigned char, size_t) \
  F(cuMemFree_v2, DevPtr) \
  F(cuMemHostAlloc, void **, size_t, unsigned) \
  F(cuMemFreeHost, void *) \

@@ -1,7 +1,14 @@
 # lattice-ml — Zero-dependency Zig 0.17 + Metal (+ CUDA SM 8.9) Makefile
 SDK := $(shell xcrun --show-sdk-path)
 
-.PHONY: all clean test
+.PHONY: all clean test cuda-ptx
+
+CUDA_CLANG ?= $(shell command -v /opt/homebrew/opt/llvm@22/bin/clang++ || command -v clang++)
+
+cuda-ptx: dist/cuda/router_sm89.ptx
+dist/cuda/router_sm89.ptx: src/cuda/compute.cu $(wildcard src/cuda/*.cuh src/cuda/*.h src/cuda/router.cu)
+	mkdir -p dist/cuda
+	$(CUDA_CLANG) -x cuda --cuda-device-only -nocudainc -nocudalib --cuda-gpu-arch=sm_89 -Xclang -target-feature -Xclang +ptx80 -O3 -S $< -o $@
 
 all: lattice
 
