@@ -72,6 +72,12 @@ struct MetalCompute {
     id<MTLComputePipelineState> pso_majorana_vq4d_gu;
     id<MTLComputePipelineState> pso_majorana_vq4d_dn;
     id<MTLComputePipelineState> pso_majorana_vq4d_grp;
+    id<MTLComputePipelineState> pso_majorana_vq4d9b_gu;
+    id<MTLComputePipelineState> pso_majorana_vq4d9b_dn;
+    id<MTLComputePipelineState> pso_majorana_vq4d10b_gu;
+    id<MTLComputePipelineState> pso_majorana_vq4d10b_dn;
+    id<MTLComputePipelineState> pso_majorana_vq8du8_gu;
+    id<MTLComputePipelineState> pso_majorana_vq8du8_dn;
     id<MTLComputePipelineState> pso_majorana_moe_gemv_fp16;
     id<MTLComputePipelineState> pso_majorana_moe_gemm_grp;
     id<MTLComputePipelineState> pso_majorana_moe_gemm_grp_mma;
@@ -496,6 +502,12 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
         ADD_PSO(pso_majorana_vq4d_gu,       "majorana_vq4d_gemv_gu_top8_b_f32", 128);
         ADD_PSO(pso_majorana_vq4d_dn,       "majorana_vq4d_gemv_dn_top8_b_f32", 128);
         ADD_PSO(pso_majorana_vq4d_grp,      "majorana_vq4d_gemm_grouped_f32", 128);
+        ADD_PSO(pso_majorana_vq4d9b_gu,     "majorana_vq4d9b_gemv_gu_top8_b_f32", 128);
+        ADD_PSO(pso_majorana_vq4d9b_dn,     "majorana_vq4d9b_gemv_dn_top8_b_f32", 128);
+        ADD_PSO(pso_majorana_vq4d10b_gu,    "majorana_vq4d10b_gemv_gu_top8_b_f32", 128);
+        ADD_PSO(pso_majorana_vq4d10b_dn,    "majorana_vq4d10b_gemv_dn_top8_b_f32", 128);
+        ADD_PSO(pso_majorana_vq8du8_gu,     "majorana_vq8du8_gemv_gu_top8_b_f32", 64);
+        ADD_PSO(pso_majorana_vq8du8_dn,     "majorana_vq8du8_gemv_dn_top8_b_f32", 64);
         ADD_PSO(pso_majorana_moe_gemv_fp16, "majorana_moe_gemv_top8_b_fp16", 256);
         ADD_PSO(pso_majorana_moe_gemm_grp,  "majorana_moe_gemm_grouped_f32", 256);
         ADD_PSO(pso_majorana_moe_gemm_grp_mma, "majorana_moe_gemm_grouped_mma_f32", 128);
@@ -833,6 +845,9 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
             !mc->pso_attn_prep_q8 || !mc->pso_attn_dec_q8 || !mc->pso_attn_prep_k4v2 || !mc->pso_attn_dec_k4v2 ||
             !mc->pso_moe_route || !mc->pso_majorana_moe_in || !mc->pso_majorana_moe_mid || !mc->pso_majorana_moe_out ||
             !mc->pso_majorana_vq4d_gu || !mc->pso_majorana_vq4d_dn ||
+            !mc->pso_majorana_vq4d9b_gu || !mc->pso_majorana_vq4d9b_dn ||
+            !mc->pso_majorana_vq4d10b_gu || !mc->pso_majorana_vq4d10b_dn ||
+            !mc->pso_majorana_vq8du8_gu || !mc->pso_majorana_vq8du8_dn ||
             !mc->pso_mlx_q4_g64 || !mc->pso_mlx_q4_g64_b || !mc->pso_mlx_q4_g64_mma ||
             !mc->pso_argmax_conf || !mc->router_scratch || !mc->argmax_scratch || !mc->attn_splitk_scratch) {
             mc_destroy(mc);
@@ -972,6 +987,12 @@ void mc_destroy(MetalCompute* mc) {
         mc->pso_majorana_vq4d_gu = nil;
         mc->pso_majorana_vq4d_dn = nil;
         mc->pso_majorana_vq4d_grp = nil;
+        mc->pso_majorana_vq4d9b_gu = nil;
+        mc->pso_majorana_vq4d9b_dn = nil;
+        mc->pso_majorana_vq4d10b_gu = nil;
+        mc->pso_majorana_vq4d10b_dn = nil;
+        mc->pso_majorana_vq8du8_gu = nil;
+        mc->pso_majorana_vq8du8_dn = nil;
         mc->pso_majorana_moe_gemv_fp16 = nil;
         mc->pso_majorana_moe_gemm_grp = nil;
         mc->pso_majorana_moe_gemm_grp_mma = nil;
@@ -2817,6 +2838,143 @@ void mc_cmd_majorana_repack_vq4d(
         [cmd->enc setBytes:&p length:sizeof(p) atIndex:7];
         [cmd->enc dispatchThreadgroups:MTLSizeMake(M >> 4, K >> 7, n_experts)
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+void mc_cmd_majorana_vq2_moe_top8_b(
+    MetalCmd* cmd, MetalBuf* vq_buf, MetalBuf* signs_buf, MetalBuf* descs, MetalBuf* vq_lut,
+    MetalBuf* router_ids, MetalBuf* router_w, MetalBuf* group_meta, MetalBuf* x_in,
+    MetalBuf* x_rot_g, MetalBuf* x_rot_u, MetalBuf* z_g, MetalBuf* z_u,
+    MetalBuf* h_rot, MetalBuf* z_d, MetalBuf* moe_out,
+    uint32_t D, uint32_t N_FF, uint32_t top_k, uint32_t B, float gate_cap, float up_cap,
+    uint32_t vq_mode
+) {
+    if (B == 0) return;
+    if (vq_mode == 0u) {
+        mc_cmd_majorana_vq4d_moe_top8_b(cmd, vq_buf, signs_buf, descs, vq_lut, router_ids, router_w,
+            group_meta, x_in, x_rot_g, x_rot_u, z_g, z_u, h_rot, z_d, moe_out,
+            D, N_FF, top_k, B, gate_cap, up_cap);
+        return;
+    }
+    const size_t n_experts = 128;
+    const size_t s_sz = n_experts * (size_t)N_FF * ((size_t)D >> 7) * sizeof(uint16_t);
+    const size_t w_sz = (vq_mode == 3u)
+        ? (n_experts * (size_t)N_FF * ((size_t)D >> 5) * sizeof(uint32_t))
+        : (n_experts * (size_t)N_FF * ((size_t)D >> 4) * sizeof(uint32_t));
+    const size_t h_sz = (vq_mode == 1u)
+        ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * sizeof(uint32_t))
+        : ((vq_mode == 2u) ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * 2u * sizeof(uint32_t)) : 0u);
+    const size_t h_base = 3u * w_sz;
+    const size_t s_base = 3u * (w_sz + h_sz);
+    id<MTLBuffer> meta_buf = router_ids->buf;
+    (void)group_meta;
+
+    // Stage 1: Input FWHT-768
+    {
+        MajoranaMoeInParams p = { D, 768, top_k, B, 0u };
+        [cmd->enc setComputePipelineState:cmd->mc->pso_majorana_moe_in];
+        [cmd->enc setBuffer:x_in->buf offset:0 atIndex:0];
+        [cmd->enc setBuffer:signs_buf->buf offset:0 atIndex:1];
+        [cmd->enc setBuffer:descs->buf offset:0 atIndex:2];
+        [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:3];
+        [cmd->enc setBuffer:x_rot_g->buf offset:0 atIndex:4];
+        [cmd->enc setBuffer:x_rot_u->buf offset:0 atIndex:5];
+        [cmd->enc setBytes:&p length:sizeof(p) atIndex:6];
+        [cmd->enc setBuffer:meta_buf offset:0 atIndex:7];
+        [cmd->enc dispatchThreadgroups:MTLSizeMake(D / 768, top_k, B) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    // Stage 2: Gate + Up (mode 1 = VQ4D-9b-sgn, mode 2 = VQ4D-10b-sgn, mode 3 = VQ8D-u8)
+    {
+        MajoranaMoeGemvParams p = { N_FF, D, top_k, B, 0 };
+        if (vq_mode == 3u) {
+            [cmd->enc setComputePipelineState:cmd->mc->pso_majorana_vq8du8_gu];
+            [cmd->enc setBuffer:vq_buf->buf offset:0 atIndex:0];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base atIndex:1];
+            [cmd->enc setBuffer:vq_buf->buf offset:w_sz atIndex:2];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base + s_sz atIndex:3];
+            [cmd->enc setBuffer:vq_lut->buf offset:0 atIndex:4];
+            [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:5];
+            [cmd->enc setBuffer:x_rot_g->buf offset:0 atIndex:6];
+            [cmd->enc setBuffer:x_rot_u->buf offset:0 atIndex:7];
+            [cmd->enc setBuffer:z_g->buf offset:0 atIndex:8];
+            [cmd->enc setBuffer:z_u->buf offset:0 atIndex:9];
+            [cmd->enc setBytes:&p length:sizeof(p) atIndex:10];
+            [cmd->enc dispatchThreadgroups:MTLSizeMake(N_FF >> 4, top_k * 2, B)
+                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [cmd->enc setComputePipelineState:(vq_mode == 1u ? cmd->mc->pso_majorana_vq4d9b_gu : cmd->mc->pso_majorana_vq4d10b_gu)];
+            [cmd->enc setBuffer:vq_buf->buf offset:0 atIndex:0];
+            [cmd->enc setBuffer:vq_buf->buf offset:h_base atIndex:1];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base atIndex:2];
+            [cmd->enc setBuffer:vq_buf->buf offset:w_sz atIndex:3];
+            [cmd->enc setBuffer:vq_buf->buf offset:h_base + h_sz atIndex:4];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base + s_sz atIndex:5];
+            [cmd->enc setBuffer:vq_lut->buf offset:0 atIndex:6];
+            [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:7];
+            [cmd->enc setBuffer:x_rot_g->buf offset:0 atIndex:8];
+            [cmd->enc setBuffer:x_rot_u->buf offset:0 atIndex:9];
+            [cmd->enc setBuffer:z_g->buf offset:0 atIndex:10];
+            [cmd->enc setBuffer:z_u->buf offset:0 atIndex:11];
+            [cmd->enc setBytes:&p length:sizeof(p) atIndex:12];
+            [cmd->enc dispatchThreadgroups:MTLSizeMake(N_FF >> 4, top_k * 2, B)
+                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+    // Stage 3: SwiGLU + FWHT-384
+    {
+        MajoranaMoeMidParams p = { N_FF, 384, top_k, B, gate_cap, up_cap, 0u };
+        [cmd->enc setComputePipelineState:cmd->mc->pso_majorana_moe_mid];
+        [cmd->enc setBuffer:z_g->buf offset:0 atIndex:0];
+        [cmd->enc setBuffer:z_u->buf offset:0 atIndex:1];
+        [cmd->enc setBuffer:signs_buf->buf offset:0 atIndex:2];
+        [cmd->enc setBuffer:descs->buf offset:0 atIndex:3];
+        [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:4];
+        [cmd->enc setBuffer:h_rot->buf offset:0 atIndex:5];
+        [cmd->enc setBytes:&p length:sizeof(p) atIndex:6];
+        [cmd->enc setBuffer:meta_buf offset:0 atIndex:7];
+        [cmd->enc dispatchThreadgroups:MTLSizeMake(N_FF / 384, top_k, B) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    // Stage 4: Down
+    {
+        MajoranaMoeGemvParams p = { D, N_FF, top_k, B, 2 };
+        if (vq_mode == 3u) {
+            [cmd->enc setComputePipelineState:cmd->mc->pso_majorana_vq8du8_dn];
+            [cmd->enc setBuffer:vq_buf->buf offset:2u * w_sz atIndex:0];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base + 2u * s_sz atIndex:1];
+            [cmd->enc setBuffer:vq_lut->buf offset:0 atIndex:2];
+            [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:3];
+            [cmd->enc setBuffer:h_rot->buf offset:0 atIndex:4];
+            [cmd->enc setBuffer:z_d->buf offset:0 atIndex:5];
+            [cmd->enc setBytes:&p length:sizeof(p) atIndex:6];
+            [cmd->enc dispatchThreadgroups:MTLSizeMake(D >> 4, top_k, B)
+                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [cmd->enc setComputePipelineState:(vq_mode == 1u ? cmd->mc->pso_majorana_vq4d9b_dn : cmd->mc->pso_majorana_vq4d10b_dn)];
+            [cmd->enc setBuffer:vq_buf->buf offset:2u * w_sz atIndex:0];
+            [cmd->enc setBuffer:vq_buf->buf offset:h_base + 2u * h_sz atIndex:1];
+            [cmd->enc setBuffer:vq_buf->buf offset:s_base + 2u * s_sz atIndex:2];
+            [cmd->enc setBuffer:vq_lut->buf offset:0 atIndex:3];
+            [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:4];
+            [cmd->enc setBuffer:h_rot->buf offset:0 atIndex:5];
+            [cmd->enc setBuffer:z_d->buf offset:0 atIndex:6];
+            [cmd->enc setBytes:&p length:sizeof(p) atIndex:7];
+            [cmd->enc dispatchThreadgroups:MTLSizeMake(D >> 4, top_k, B)
+                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+    // Stage 5: Output FWHT-768 + Weighted Reduce
+    {
+        MajoranaMoeInParams p = { D, 768, top_k, B, 0u };
+        [cmd->enc setComputePipelineState:cmd->mc->pso_majorana_moe_out];
+        [cmd->enc setBuffer:z_d->buf offset:0 atIndex:0];
+        [cmd->enc setBuffer:signs_buf->buf offset:0 atIndex:1];
+        [cmd->enc setBuffer:descs->buf offset:0 atIndex:2];
+        [cmd->enc setBuffer:router_ids->buf offset:0 atIndex:3];
+        [cmd->enc setBuffer:router_w->buf offset:0 atIndex:4];
+        [cmd->enc setBuffer:moe_out->buf offset:0 atIndex:5];
+        [cmd->enc setBytes:&p length:sizeof(p) atIndex:6];
+        [cmd->enc setBuffer:meta_buf offset:0 atIndex:7];
+        [cmd->enc dispatchThreadgroups:MTLSizeMake(D / 768, 1, B) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 }
 

@@ -1,13 +1,28 @@
 //! lattice — Minimal standalone CLI & OpenAI HTTP server for lattice-ml (VQ4D-u8).
 const std = @import("std");
+const is_windows = @import("builtin").os.tag == .windows;
+const is_cuda_target = @import("builtin").os.tag == .windows or @import("builtin").os.tag == .linux;
+pub const resident_gguf = is_cuda_target;
 const engine_mod = @import("engine.zig");
 const tok_mod = @import("tokenizer.zig");
 const sampler_mod = @import("sampler.zig");
 const http = @import("http_server.zig");
 const backend = @import("backend/backend.zig");
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn close(fd: c_int) c_int;
+const c_posix = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn close(fd: c_int) c_int;
+};
+
+comptime {
+    if (is_cuda_target) {
+        @export(&inkRouterPtxImpl, .{ .name = "ink_router_ptx" });
+    }
+}
+
+fn inkRouterPtxImpl() callconv(.c) [*:0]const u8 {
+    return @embedFile("router_ptx");
+}
 
 fn printUsage() void {
     std.debug.print(
@@ -30,12 +45,7 @@ fn loadTokenizer(alloc: std.mem.Allocator, model_dir: []const u8) !tok_mod.Token
 }
 
 fn writeStdout(s: []const u8) void {
-    var rest = s;
-    while (rest.len > 0) {
-        const n = std.c.write(1, rest.ptr, rest.len);
-        if (n <= 0) break;
-        rest = rest[@intCast(n)..];
-    }
+    backend.writeStdout(s);
 }
 
 fn cmdRun(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !void {
@@ -169,14 +179,14 @@ fn cmdServe(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !void {
 
     http.installSignalHandlers();
     const srv_fd = try http.createListenSocket(.{ 127, 0, 0, 1 }, port, 16);
-    defer _ = close(srv_fd);
+    defer _ = c_posix.close(srv_fd);
     std.debug.print("[lattice] OpenAI HTTP server listening on http://127.0.0.1:{d} (ctx={d}, kv={s})\n", .{
         port, max_ctx, if (kv_k4v2) "K4V2" else "Q8",
     });
 
     while (!http.isShuttingDown()) {
         const cfd = http.acceptClient(srv_fd, 500) orelse continue;
-        defer _ = close(cfd);
+        defer _ = c_posix.close(cfd);
         const req = http.readHttpRequest(alloc, cfd) catch continue;
         defer alloc.free(req.raw);
         const hdr_end = req.hdr_end orelse continue;
@@ -291,9 +301,13 @@ fn cmdServe(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    _ = setenv("INKLING_VQ4D", "1", 0);
+    if (!is_windows) _ = c_posix.setenv("INKLING_VQ4D", "1", 0);
     const alloc = std.heap.c_allocator;
-    var args_it = std.process.Args.Iterator.init(init.minimal.args);
+    var args_it = if (is_windows)
+        try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc)
+    else
+        std.process.Args.Iterator.init(init.minimal.args);
+    defer if (is_windows) args_it.deinit();
     _ = args_it.next();
     const sub = args_it.next() orelse {
         printUsage();
@@ -302,6 +316,10 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, sub, "run")) {
         return cmdRun(alloc, &args_it);
     } else if (std.mem.eql(u8, sub, "serve")) {
+        if (is_windows) {
+            std.debug.print("lattice serve is not yet supported on Windows; use 'lattice run'\n", .{});
+            return error.UnsupportedOnWindows;
+        }
         return cmdServe(alloc, &args_it);
     } else {
         printUsage();

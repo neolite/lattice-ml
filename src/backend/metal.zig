@@ -78,6 +78,7 @@ pub extern "c" fn mc_cmd_majorana_gemv_v1(cmd: *MetalCmd, trellis: *MetalBuf, tr
 pub const mc_cmd_majorana_moe_top8_b = ops.cmd_majorana_moe_top8_b;
 pub const mc_cmd_majorana_repack_vq4d = ops.cmd_majorana_repack_vq4d;
 pub const mc_cmd_majorana_vq4d_moe_top8_b = ops.cmd_majorana_vq4d_moe_top8_b;
+pub const mc_cmd_majorana_vq2_moe_top8_b = ops.cmd_majorana_vq2_moe_top8_b;
 pub extern "c" fn mc_cmd_vec_scale(cmd: *MetalCmd, x: *MetalBuf, x_off: usize, scale: f32, N: u32) void;
 pub extern "c" fn mc_cmd_vec_scale_sigmoid_rows(cmd: *MetalCmd, x: *MetalBuf, gate: *MetalBuf, N: u32, B: u32) void;
 pub extern "c" fn mc_cmd_swiglu_scale_sigmoid(cmd: *MetalCmd, gate: *MetalBuf, up: *MetalBuf, shgate: *MetalBuf, out: *MetalBuf, N: u32, B: u32) void;

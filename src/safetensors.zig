@@ -1,17 +1,48 @@
 const std = @import("std");
+const is_windows = @import("builtin").os.tag == .windows;
 
-extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
-extern "c" fn close(fd: c_int) c_int;
-extern "c" fn pread(fd: c_int, buf: *anyopaque, nbyte: usize, offset: i64) isize;
-extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+const c_posix = struct {
+    extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn pread(fd: c_int, buf: *anyopaque, nbyte: usize, offset: i64) isize;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+};
+
+const c_win = struct {
+    extern "c" fn _open(path: [*:0]const u8, oflag: c_int, ...) c_int;
+    extern "c" fn _close(fd: c_int) c_int;
+    extern "c" fn _lseeki64(fd: c_int, offset: i64, origin: c_int) i64;
+    extern "c" fn _read(fd: c_int, buf: *anyopaque, count: c_uint) c_int;
+};
 
 const F_NOCACHE: c_int = 48; // macOS F_NOCACHE
+
+fn openRead(path: [*:0]const u8) c_int {
+    return if (is_windows) c_win._open(path, 0x8000) else c_posix.open(path, 0);
+}
+
+fn closeFd(fd: c_int) void {
+    if (fd < 0) return;
+    if (is_windows) {
+        _ = c_win._close(fd);
+    } else {
+        _ = c_posix.close(fd);
+    }
+}
+
+fn preadSome(fd: c_int, buf: [*]u8, len: usize, offset: u64) isize {
+    if (is_windows) {
+        if (c_win._lseeki64(fd, @intCast(offset), 0) < 0) return -1;
+        return @intCast(c_win._read(fd, buf, @intCast(@min(len, 16 * 1024 * 1024))));
+    }
+    return c_posix.pread(fd, buf, len, @intCast(offset));
+}
 
 fn preadExact(fd: c_int, buf: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < buf.len) {
-        const n = pread(fd, buf.ptr + done, buf.len - done, @intCast(offset + done));
-        if (n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+        const n = preadSome(fd, buf.ptr + done, buf.len - done, offset + done);
+        if (!is_windows and n < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
         if (n <= 0) return error.UnexpectedEof;
         done += @intCast(n);
     }
@@ -97,9 +128,9 @@ pub const SafetensorsBundle = struct {
         const idx_path = try std.fmt.allocPrintSentinel(alloc, "{s}/model.safetensors.index.json", .{trimmed}, 0);
         defer alloc.free(idx_path);
 
-        const idx_fd = open(idx_path.ptr, 0);
+        const idx_fd = openRead(idx_path.ptr);
         if (idx_fd >= 0) {
-            defer _ = close(idx_fd);
+            defer closeFd(idx_fd);
             const idx_bytes = try readAllFd(alloc, idx_fd);
             defer alloc.free(idx_bytes);
 
@@ -152,7 +183,7 @@ pub const SafetensorsBundle = struct {
 
     pub fn deinit(self: *SafetensorsBundle) void {
         for (self.fds.items) |fd| {
-            if (fd >= 0) _ = close(fd);
+            if (fd >= 0) closeFd(fd);
         }
         self.fds.deinit(self.alloc);
         self.tensors.deinit(self.alloc);
@@ -194,11 +225,11 @@ pub const SafetensorsBundle = struct {
         nocache: bool,
         skip_prefix: ?[]const u8,
     ) !void {
-        const fd = open(path_z.ptr, 0);
+        const fd = openRead(path_z.ptr);
         if (fd < 0) return error.FileOpenFailed;
-        errdefer _ = close(fd);
+        errdefer closeFd(fd);
         if (nocache and @import("builtin").os.tag == .macos) {
-            _ = fcntl(fd, F_NOCACHE, @as(c_int, 1));
+            _ = c_posix.fcntl(fd, F_NOCACHE, @as(c_int, 1));
         }
 
         var hdr_len_bytes: [8]u8 = undefined;
@@ -265,7 +296,7 @@ fn readAllFd(alloc: std.mem.Allocator, fd: c_int) ![]u8 {
     var tmp: [65536]u8 = undefined;
     var off: u64 = 0;
     while (true) {
-        const n = pread(fd, &tmp, tmp.len, @intCast(off));
+        const n = preadSome(fd, &tmp, tmp.len, off);
         if (n < 0) return error.ReadFailed;
         if (n == 0) break;
         const nu: usize = @intCast(n);
@@ -291,14 +322,14 @@ test "safetensors header parse and read" {
     for (0..30) |i| payload[i] = @intCast((i * 7 + 3) & 0xFF);
 
     // O_WRONLY|O_CREAT|O_TRUNC on macOS = 0x0001 | 0x0200 | 0x0400 = 0x0601
-    const wfd = open(path.ptr, 0x0601, @as(c_int, 0o644));
+    const wfd = c_posix.open(path.ptr, 0x0601, @as(c_int, 0o644));
     try std.testing.expect(wfd >= 0);
     var len_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_le, header.len, .little);
     try std.testing.expectEqual(@as(isize, 8), write(wfd, &len_le, 8));
     try std.testing.expectEqual(@as(isize, @intCast(header.len)), write(wfd, header.ptr, header.len));
     try std.testing.expectEqual(@as(isize, 30), write(wfd, &payload, 30));
-    _ = close(wfd);
+    _ = c_posix.close(wfd);
 
     var bundle = try SafetensorsBundle.openFile(alloc, path, false, "vision_tower.");
     defer bundle.deinit();

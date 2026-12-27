@@ -391,19 +391,14 @@ pub const MajoranaEmbed = struct {
     }
 };
 
-fn preadAll(fd: std.c.fd_t, dst: []u8, off: i64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const n = std.c.pread(fd, dst.ptr + done, dst.len - done, off + @as(i64, @intCast(done)));
-        if (n <= 0) return error.UnexpectedEof;
-        done += @intCast(n);
-    }
+fn preadAll(fd: c_int, dst: []u8, off: i64) !void {
+    try backend.preadExact(fd, dst.ptr, dst.len, @intCast(off));
 }
 
 pub fn readStMetadataJson(alloc: std.mem.Allocator, path_z: [:0]const u8) ![]u8 {
-    const fd = std.c.open(path_z.ptr, .{}, @as(std.c.mode_t, 0));
+    const fd = backend.openRead(path_z.ptr);
     if (fd < 0) return error.FileOpenFailed;
-    defer _ = std.c.close(fd);
+    defer backend.closeFd(fd);
     var hdr_len_bytes: [8]u8 = undefined;
     try preadAll(fd, &hdr_len_bytes, 0);
     const hdr_len: usize = @intCast(std.mem.readInt(u64, &hdr_len_bytes, .little));
@@ -1099,11 +1094,13 @@ pub const MajoranaState = struct {
     v1_s_luts: [4][128]f32 = undefined,
     layer_buf: [N_LAYERS]?*Buffer = @splat(null),
     layer_descs: [N_LAYERS]?*Buffer = @splat(null),
-    // Experimental INKLING_VQ4D=1 (2.125 bpw AoSoA16, 2 KB SRAM LUT)
+    // Experimental INKLING_VQ4D=1 (v0.1 VQ4D-u8 + v0.2 VQ2H hybrid modes 1/2/3)
     use_vq4d: bool = false,
     vq4d_lut: ?*Buffer = null,
     vq4d_buf: [N_LAYERS]?*Buffer = @splat(null),
     vq4d_signs: [N_LAYERS]?*Buffer = @splat(null),
+    vq2_mode: [N_LAYERS]u32 = @splat(0),
+    vq2_lut: [N_LAYERS]?*Buffer = @splat(null),
     // MoE scratch buffers (2.65 MB total for MAX_BATCH=8, TOP_K=8)
     x_rot_g: *Buffer = undefined,
     x_rot_u: *Buffer = undefined,
@@ -1204,16 +1201,31 @@ pub const MajoranaState = struct {
                 defer self.alloc.free(vqp);
                 const sgp = try std.fmt.allocPrintSentinel(self.alloc, "{s}/vq4d/L{d:0>2}.signs", .{ dir_path, L }, 0);
                 defer self.alloc.free(sgp);
-                const fd_vq = std.c.open(vqp.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                const fd_vq = backend.openRead(vqp.ptr);
                 if (fd_vq >= 0) {
-                    defer _ = std.c.close(fd_vq);
-                    const fd_sg = std.c.open(sgp.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                    defer backend.closeFd(fd_vq);
+                    const fd_sg = backend.openRead(sgp.ptr);
                     if (fd_sg >= 0) {
-                        defer _ = std.c.close(fd_sg);
+                        defer backend.closeFd(fd_sg);
                         const n_exp: usize = 128;
-                        const w_sz: usize = n_exp * INTER * (HIDDEN / 16) * 4;
                         const s_sz: usize = n_exp * INTER * (HIDDEN / 128) * 2;
-                        const vq_bytes: usize = 3 * (w_sz + s_sz);
+                        var hdr: [16]u8 = undefined;
+                        try backend.preadExact(fd_vq, &hdr, 16, 0);
+                        const is_vq2h = std.mem.eql(u8, hdr[0..4], "VQ2H");
+                        const mode: u32 = if (is_vq2h) std.mem.readInt(u32, hdr[4..8], .little) else 0;
+                        const lut_bytes: usize = if (is_vq2h) std.mem.readInt(u32, hdr[8..12], .little) else 0;
+                        const data_off: usize = if (is_vq2h) (16 + lut_bytes) else 0;
+                        const w_sz: usize = if (mode == 3)
+                            (n_exp * INTER * (HIDDEN / 32) * 4)
+                        else
+                            (n_exp * INTER * (HIDDEN / 16) * 4);
+                        const h_sz: usize = if (mode == 1)
+                            (n_exp * INTER * (HIDDEN / 128) * 4)
+                        else if (mode == 2)
+                            (n_exp * INTER * (HIDDEN / 128) * 8)
+                        else
+                            0;
+                        const vq_bytes: usize = 3 * (w_sz + h_sz + s_sz);
                         const signs_bytes: usize = n_exp * 3 * (288 + 144);
                         if (backend.cudaGguf) {
                             const vq_buf = backend.allocScratch(self.mc, vq_bytes, "maj_vq4d_layer") orelse return error.OutOfWiredBudget;
@@ -1224,7 +1236,7 @@ pub const MajoranaState = struct {
                             var off: usize = 0;
                             while (off < vq_bytes) {
                                 const take = @min(chunk_sz, vq_bytes - off);
-                                try backend.preadExact(fd_vq, tmp.ptr, take, off);
+                                try backend.preadExact(fd_vq, tmp.ptr, take, data_off + off);
                                 try backend.cuda.writeDevice(vq_buf, off, tmp[0..take]);
                                 off += take;
                             }
@@ -1233,6 +1245,7 @@ pub const MajoranaState = struct {
                             self.layer_descs[L] = sbuf; // unused by CUDA VQ4D kernels
                             self.vq4d_buf[L] = vq_buf;
                             self.vq4d_signs[L] = sbuf;
+                            self.vq2_mode[L] = mode;
                             total_bytes += vq_bytes + signs_bytes;
                             vq4d_disk_hits += 1;
                             continue;
@@ -1240,11 +1253,16 @@ pub const MajoranaState = struct {
                         const vq_buf = ops.alloc_buf(self.mc, vq_bytes, "maj_vq4d_layer") orelse return error.OutOfWiredBudget;
                         const sbuf = ops.alloc_buf(self.mc, signs_bytes, "maj_vq4d_signs") orelse return error.OutOfWiredBudget;
                         const dbuf = ops.alloc_buf(self.mc, n_exp * 3 * @sizeOf(MajoranaExpertDesc), "maj_vq4d_desc") orelse return error.OutOfWiredBudget;
-                        try backend.preadExact(fd_vq, ops.buf_ptr(vq_buf), vq_bytes, 0);
+                        if (is_vq2h and lut_bytes > 0) {
+                            const lbuf = ops.alloc_buf(self.mc, lut_bytes, "maj_vq2_lut") orelse return error.OutOfWiredBudget;
+                            try backend.preadExact(fd_vq, ops.buf_ptr(lbuf), lut_bytes, 16);
+                            self.vq2_lut[L] = lbuf;
+                        }
+                        try backend.preadExact(fd_vq, ops.buf_ptr(vq_buf), vq_bytes, data_off);
                         try backend.preadExact(fd_sg, ops.buf_ptr(sbuf), signs_bytes, 0);
                         const descs: [*]MajoranaExpertDesc = @ptrCast(@alignCast(ops.buf_ptr(dbuf)));
                         var wscales: [n_exp * 3]f32 = @splat(1.0);
-                        _ = std.c.pread(fd_sg, @ptrCast(&wscales), wscales.len * 4, @intCast(signs_bytes));
+                        _ = backend.preadSome(fd_sg, @ptrCast(&wscales), wscales.len * 4, signs_bytes);
                         var scurs: usize = 0;
                         for (0..n_exp) |eid| {
                             for (0..3) |p_idx| {
@@ -1266,7 +1284,8 @@ pub const MajoranaState = struct {
                         self.layer_descs[L] = dbuf;
                         self.vq4d_buf[L] = vq_buf;
                         self.vq4d_signs[L] = sbuf;
-                        total_bytes += vq_bytes + signs_bytes;
+                        self.vq2_mode[L] = mode;
+                        total_bytes += vq_bytes + signs_bytes + lut_bytes;
                         vq4d_disk_hits += 1;
                         continue;
                     }
@@ -1499,7 +1518,8 @@ pub const MajoranaState = struct {
                 self.vq4d_buf[L] = vq_buf;
                 self.vq4d_signs[L] = sbuf;
                 total_bytes = total_bytes - layer_bytes + vq_bytes + signs_bytes;
-                if (save_vq4d) {
+                if (comptime @import("builtin").os.tag != .windows) {
+                    if (save_vq4d) {
                     const vq_dir = try std.fmt.allocPrintSentinel(self.alloc, "{s}/vq4d", .{dir_path}, 0);
                     defer self.alloc.free(vq_dir);
                     _ = std.c.mkdir(vq_dir.ptr, 0o755);
@@ -1527,6 +1547,7 @@ pub const MajoranaState = struct {
                         _ = std.c.write(fs, @ptrCast(&wscales), wscales.len * 4);
                     }
                 }
+                }
             }
         }
         std.debug.print("[majorana] pinned 24/24 {s} expert layers ({d:.2} GiB wired, vq4d_disk={d}/24)\n", .{
@@ -1550,30 +1571,60 @@ pub const MajoranaState = struct {
         up_cap: f32,
     ) void {
         if (self.use_vq4d) {
-            ops.cmd_majorana_vq4d_moe_top8_b(
-                cmd,
-                self.vq4d_buf[layer].?,
-                self.vq4d_signs[layer].?,
-                self.layer_descs[layer].?,
-                self.vq4d_lut.?,
-                router_ids,
-                router_w,
-                group_meta,
-                ffn_normed,
-                self.x_rot_g,
-                self.x_rot_u,
-                self.z_g,
-                self.z_u,
-                self.h_rot,
-                self.z_d,
-                moe_out,
-                HIDDEN,
-                INTER,
-                8,
-                @intCast(B),
-                gate_cap,
-                up_cap,
-            );
+            const vq_mode = self.vq2_mode[layer];
+            const lut_buf = self.vq2_lut[layer] orelse self.vq4d_lut.?;
+            if (vq_mode == 0) {
+                ops.cmd_majorana_vq4d_moe_top8_b(
+                    cmd,
+                    self.vq4d_buf[layer].?,
+                    self.vq4d_signs[layer].?,
+                    self.layer_descs[layer].?,
+                    lut_buf,
+                    router_ids,
+                    router_w,
+                    group_meta,
+                    ffn_normed,
+                    self.x_rot_g,
+                    self.x_rot_u,
+                    self.z_g,
+                    self.z_u,
+                    self.h_rot,
+                    self.z_d,
+                    moe_out,
+                    HIDDEN,
+                    INTER,
+                    8,
+                    @intCast(B),
+                    gate_cap,
+                    up_cap,
+                );
+            } else {
+                ops.cmd_majorana_vq2_moe_top8_b(
+                    cmd,
+                    self.vq4d_buf[layer].?,
+                    self.vq4d_signs[layer].?,
+                    self.layer_descs[layer].?,
+                    lut_buf,
+                    router_ids,
+                    router_w,
+                    group_meta,
+                    ffn_normed,
+                    self.x_rot_g,
+                    self.x_rot_u,
+                    self.z_g,
+                    self.z_u,
+                    self.h_rot,
+                    self.z_d,
+                    moe_out,
+                    HIDDEN,
+                    INTER,
+                    8,
+                    @intCast(B),
+                    gate_cap,
+                    up_cap,
+                    vq_mode,
+                );
+            }
             return;
         }
         if (backend.cudaGguf) return;
