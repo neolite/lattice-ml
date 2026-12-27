@@ -1230,6 +1230,14 @@ pub const MajoranaState = struct {
                         if (backend.cudaGguf) {
                             const vq_buf = backend.allocScratch(self.mc, vq_bytes, "maj_vq4d_layer") orelse return error.OutOfWiredBudget;
                             const sbuf = backend.allocScratch(self.mc, signs_bytes, "maj_vq4d_signs") orelse return error.OutOfWiredBudget;
+                            if (is_vq2h and lut_bytes > 0) {
+                                const lbuf = backend.allocScratch(self.mc, lut_bytes, "maj_vq2_lut") orelse return error.OutOfWiredBudget;
+                                const ltmp = try self.alloc.alloc(u8, lut_bytes);
+                                defer self.alloc.free(ltmp);
+                                try backend.preadExact(fd_vq, ltmp.ptr, lut_bytes, 16);
+                                try backend.cuda.writeDevice(lbuf, 0, ltmp);
+                                self.vq2_lut[L] = lbuf;
+                            }
                             const chunk_sz: usize = 16 * 1024 * 1024;
                             const tmp = try self.alloc.alloc(u8, chunk_sz);
                             defer self.alloc.free(tmp);
@@ -1246,7 +1254,7 @@ pub const MajoranaState = struct {
                             self.vq4d_buf[L] = vq_buf;
                             self.vq4d_signs[L] = sbuf;
                             self.vq2_mode[L] = mode;
-                            total_bytes += vq_bytes + signs_bytes;
+                            total_bytes += vq_bytes + signs_bytes + lut_bytes;
                             vq4d_disk_hits += 1;
                             continue;
                         }
