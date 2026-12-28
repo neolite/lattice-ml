@@ -109,7 +109,7 @@ fn cmdRun(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !void {
     const t_dec0 = backend.ops.now_ms();
     var emitted: u32 = 0;
     while (emitted < max_tokens and pos < max_ctx) {
-        if (next_tok == tok_mod.EOS_TOKEN_ID or next_tok == tok_mod.END_MESSAGE_ID or next_tok == tok_mod.ENDOFTEXT_ID) break;
+        if (next_tok == tok_mod.EOS_TOKEN_ID or next_tok == tok_mod.ENDOFTEXT_ID) break;
         const piece = try tok.decodeToken(alloc, next_tok);
         defer alloc.free(piece);
         writeStdout(piece);
@@ -271,7 +271,7 @@ fn cmdServe(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !void {
             if (temperature > 0.0) {
                 next_tok = try samp_scratch.sample(alloc, eng.lastLogits(), &.{}, samp_cfg, &rng_state);
             }
-            if (next_tok == tok_mod.EOS_TOKEN_ID or next_tok == tok_mod.END_MESSAGE_ID or next_tok == tok_mod.ENDOFTEXT_ID) break;
+            if (next_tok == tok_mod.EOS_TOKEN_ID or next_tok == tok_mod.ENDOFTEXT_ID) break;
             const piece = try tok.decodeToken(alloc, next_tok);
             defer alloc.free(piece);
             try raw_out.appendSlice(alloc, piece);
