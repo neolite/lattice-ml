@@ -1,0 +1,32 @@
+name: LatticeApp
+options:
+  bundleIdPrefix: ai.latticeml
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  LatticeApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources
+    entitlements:
+      path: LatticeApp.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.latticeml.LatticeApp
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/LatticeApp-Bridging-Header.h
+        LIBRARY_SEARCH_PATHS:
+          - $(PROJECT_DIR)/Lib
+        OTHER_LDFLAGS:
+          - -llattice_ios
+          - -lc
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsArbitraryLoads: NO
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalPerformanceShaders.framework
+      - sdk: Foundation.framework

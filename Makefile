@@ -1,7 +1,16 @@
 # lattice-ml — Zero-dependency Zig 0.17 + Metal (+ CUDA SM 8.9) Makefile
 SDK := $(shell xcrun --show-sdk-path)
 
-.PHONY: all clean test cuda-ptx
+.PHONY: all clean test cuda-ptx ios-lib
+
+IOS_SDK := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
+
+ios-lib: ios/LatticeApp/Lib/liblattice_ios.a
+ios/LatticeApp/Lib/liblattice_ios.a: src/c_api.zig src/lattice.h src/metal_compute.m src/metal_compute.h $(wildcard src/*.zig src/backend/*.zig src/weights/*.zig) src/kernels/lattice.metal
+	mkdir -p ios/LatticeApp/Lib
+	zig build-obj -O ReleaseFast -target aarch64-ios -femit-bin=ios/LatticeApp/Lib/lattice_ios.o src/c_api.zig
+	clang -O3 -fobjc-arc -target arm64-apple-ios18.0 -isysroot $(IOS_SDK) -c src/metal_compute.m -o ios/LatticeApp/Lib/metal_compute_ios.o
+	libtool -static -o $@ ios/LatticeApp/Lib/lattice_ios.o ios/LatticeApp/Lib/metal_compute_ios.o
 
 CUDA_CLANG ?= $(shell command -v /opt/homebrew/opt/llvm@22/bin/clang++ || command -v clang++)
 

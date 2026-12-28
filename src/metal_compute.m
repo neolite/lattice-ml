@@ -1,6 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include "metal_compute.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -303,7 +307,7 @@ struct MetalCompute {
     id<MTLBuffer> attn_splitk_scratch;
     struct MetalBuf* buf_head;
     struct MetalCmd* cached_cmd;
-    id<MTLResidencySet> residency API_AVAILABLE(macos(15.0));
+    id<MTLResidencySet> residency API_AVAILABLE(macos(15.0), ios(18.0));
     BOOL residency_dirty;
     uint64_t max_budget_bytes;
     uint64_t wired_allocated_bytes;
@@ -329,10 +333,20 @@ static double now_ms(void) {
 
 double mc_now_ms(void) { return now_ms(); }
 
+static uint64_t device_working_set_bytes(id<MTLDevice> dev) {
+#if TARGET_OS_IPHONE
+    (void)dev;
+    size_t avail = os_proc_available_memory();
+    return (avail > 0) ? (uint64_t)avail : (uint64_t)(5ULL * 1024ULL * 1024ULL * 1024ULL);
+#else
+    return dev ? (uint64_t)[dev recommendedMaxWorkingSetSize] : 0;
+#endif
+}
+
 uint64_t mc_device_wired_max(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        return dev ? (uint64_t)[dev recommendedMaxWorkingSetSize] : 0;
+        return device_working_set_bytes(dev);
     }
 }
 
@@ -422,7 +436,7 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
         MetalCompute* mc = (MetalCompute*)calloc(1, sizeof(MetalCompute));
         mc->device = dev;
         mc->queue = [dev newCommandQueue];
-        if (@available(macOS 15.0, *)) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
             MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.initialCapacity = 512;
             NSError* rerr = nil;
@@ -435,7 +449,7 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
         mc->lib = lib;
         mc->max_budget_bytes = (max_budget_bytes > 0)
             ? max_budget_bytes
-            : (uint64_t)((double)[dev recommendedMaxWorkingSetSize] * 0.93);
+            : (uint64_t)((double)device_working_set_bytes(dev) * 0.93);
         mc->wired_allocated_bytes = 0;
         const char* gm_env = getenv("DEXTER_GEMM_MODE");
         mc->dexter_gemm_mode = gm_env ? atoi(gm_env) : 0;
@@ -862,7 +876,7 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
         if (out_info) {
             memset(out_info, 0, sizeof(*out_info));
             strncpy(out_info->device_name, [[dev name] UTF8String], sizeof(out_info->device_name) - 1);
-            out_info->wired_max_bytes = [dev recommendedMaxWorkingSetSize];
+            out_info->wired_max_bytes = device_working_set_bytes(dev);
             out_info->wired_allocated_bytes = mc->wired_allocated_bytes;
             out_info->max_threads_nvfp4 = (uint32_t)mc->pso_nvfp4.maxTotalThreadsPerThreadgroup;
             out_info->max_threads_q8_0  = (uint32_t)mc->pso_q8_0.maxTotalThreadsPerThreadgroup;
