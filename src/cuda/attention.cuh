@@ -159,14 +159,14 @@ KERNEL void draft_rope(const float *x, const float *v, const float *gain, float 
     }
 }
 
-// One block per (row, query head). Eight online softmax partitions,
+// One block per (row, query head). Sixteen online softmax partitions (512 threads),
 // combined with a common maximum, without a context-sized score buffer.
 KERNEL void ink_attention(const float *q, const float *r, const float *sink,
                           const float *gate, const float *table, const Byte *kc, const Byte *vc,
                           const Half *ks, const Half *vs, float *out, unsigned pos,
                           unsigned cap, unsigned window, const float *bk, const float *bv,
                           unsigned batch, DecodeRows rows) {
-    __attribute__((shared)) float mx[8], den[8], part[8][128];
+    __attribute__((shared)) float mx[16], den[16], part[16][128];
     unsigned i=block(), lane=tid()%32, warp=tid()/32, p=pos+i/24, head=(i%24)/3;
     if (rows.n) {
         unsigned row=i/24;
@@ -184,19 +184,19 @@ KERNEL void ink_attention(const float *q, const float *r, const float *sink,
     if (!draft && warp==0) { m=sink[i]; l=1; }
     for (unsigned j=0;j<4;j++) query[j]=q[i*128+lane+32*j];
     float rel=(!draft && lane<16) ? r[i*16+lane] : 0;
-    // Each warp walks every eighth cell. Avoid a 64-bit division for
-    // every history token. Tiny drafter rings can be shorter than a warp.
     unsigned cell=(unsigned)(((U64)lo+warp)%cap);
-    unsigned step=cap>=8 ? 8 : 8%cap;
-    for (U64 n=warp;n<length;n+=8) {
+    unsigned step=cap>=16 ? 16 : 16%cap;
+    for (U64 n=warp;n<length;n+=16) {
         bool local=n>=past;
         U64 index=(local ? n-past : cell)*8+head;
         cell=cell>=cap-step ? cell-(cap-step) : cell+step;
+        float k_sc = (!local && ks) ? unpack16(ks[index]) : 1.0f;
         float dot=0;
+        U64 base_off = index*128 + lane;
         #pragma unroll
         for (unsigned j=0;j<4;j++) {
-            U64 off=index*128+lane+32*j;
-            float key=local ? bk[off] : !ks ? unpack16(((const Half*)kc)[off]) : float(kc[off])*unpack16(ks[index]);
+            U64 off=base_off+32*j;
+            float key=local ? bk[off] : (!ks ? unpack16(((const Half*)kc)[off]) : float(kc[off])*k_sc);
             dot += query[j]*key;
         }
         float score=warp_sum(dot)*0.0883883476483f;
@@ -206,11 +206,13 @@ KERNEL void ink_attention(const float *q, const float *r, const float *sink,
         }
         float next=larger(m,score), corr=exponential(m-next), weight=exponential(score-next);
         l=l*corr+weight;
+        float v_sc = (!local && vs) ? unpack16(vs[index]) : 1.0f;
+        float vw = weight * v_sc;
         #pragma unroll
         for (unsigned j=0;j<4;j++) {
-            U64 off=index*128+lane+32*j;
-            float val=local ? bv[off] : !ks ? unpack16(((const Half*)vc)[off]) : float(vc[off])*unpack16(vs[index]);
-            acc[j]=acc[j]*corr+val*weight;
+            U64 off=base_off+32*j;
+            float val=local ? bk ? bv[off] : 0.0f : (!ks ? unpack16(((const Half*)vc)[off]) : float(vc[off]));
+            acc[j]=acc[j]*corr + (local || !ks ? val*weight : val*vw);
         }
         m=next;
     }
@@ -219,8 +221,10 @@ KERNEL void ink_attention(const float *q, const float *r, const float *sink,
     asm volatile("bar.sync 0;" ::: "memory");
     if (tid()>=128) return;
     float maximum=mx[0], num=0, total=0;
-    for (int j=1;j<8;j++) maximum=larger(maximum,mx[j]);
-    for (int j=0;j<8;j++) {
+    #pragma unroll
+    for (int j=1;j<16;j++) maximum=larger(maximum,mx[j]);
+    #pragma unroll
+    for (int j=0;j<16;j++) {
         float f=exponential(mx[j]-maximum);
         total+=den[j]*f;
         num+=part[j][tid()]*f;

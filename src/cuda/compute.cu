@@ -55,8 +55,9 @@ KERNEL void rmsnorm(const float *x, const float *weights, float *out, unsigned n
 typedef unsigned long long U64;
 typedef signed char Byte;
 
-// Each group of eight lanes decodes one 34-byte Q8_0 block. Only the
-// FP16 scale is naturally 2-byte aligned. Avoid unaligned vector loads.
+// Each group of eight lanes decodes one 34-byte Q8_0 block.
+// Uses 2-byte aligned uint16x2 weight loads + 16-byte aligned float4 activation loads.
+typedef float cu_f4 __attribute__((ext_vector_type(4)));
 DEVICE float q8_partial(const Byte *row, const float *x, unsigned k) {
     unsigned lane = tid() & 31, sub = (lane & 7) * 4;
     float sum = 0;
@@ -64,9 +65,13 @@ DEVICE float q8_partial(const Byte *row, const float *x, unsigned k) {
         const Byte *p = row + b * 34;
         float scale;
         asm("cvt.f32.f16 %0, %1;" : "=f"(scale) : "h"(*reinterpret_cast<const unsigned short *>(p)));
-        float v = 0;
-        #pragma unroll
-        for (unsigned j = 0; j < 4; j++) v += p[2 + sub + j] * x[b * 32 + sub + j];
+        const unsigned short *p16 = reinterpret_cast<const unsigned short *>(p + 2 + sub);
+        unsigned w01 = p16[0], w23 = p16[1];
+        cu_f4 xv = *reinterpret_cast<const cu_f4 *>(x + b * 32 + sub);
+        float v = (float)(Byte)(w01 & 0xFFu) * xv[0]
+                + (float)(Byte)(w01 >> 8)    * xv[1]
+                + (float)(Byte)(w23 & 0xFFu) * xv[2]
+                + (float)(Byte)(w23 >> 8)    * xv[3];
         sum += scale * v;
     }
     return sum;
@@ -157,3 +162,10 @@ KERNEL void expert_down(const Byte *base, const int *ids, const float *weights,
 #include "gguf.cuh"
 #include "loop.cuh"
 #include "vq4d.cuh"
+#undef KERNEL
+#define KERNEL CUDA_ENTRY
+#include "qwen4.cuh"
+#include "qwen4_router.cuh"
+#ifdef INK_Q4_FORWARD
+#include "qwen4_forward.cuh"
+#endif

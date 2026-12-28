@@ -116,7 +116,7 @@ static void attention(Command *cmd, Buffer *q, Buffer *r, Buffer *sink, Buffer *
     DevPtr x=k->gpu+ko,y=v->gpu+vo;
     void *args[]={&q->gpu,&rel,&bias,&g,&tab,&x,&y,&s,&t,&out->gpu,&pos,&cap,&window,&key,&val,&b,&cmd->rows};
     RUN(start_timer(d));
-    RUN(launch(d,d->attention,b*24,args));
+    RUN(d->api.cuLaunchKernel(d->attention,b*24,1,1,512,1,1,0,d->stream,args,NULL));
     RUN(stop_timer(d));
     RUN(publish(d,out,0,b*3072*4));
 }
