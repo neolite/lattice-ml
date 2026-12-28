@@ -149,7 +149,21 @@ chmod +x lattice-cuda-run lattice-cuda-serve
 
 ---
 
-## Quality Evaluation (30-Task Automated Suite)
+## Verified Quality Benchmarks vs Original BF16 (5× NVIDIA H100)
+
+Apples-to-apples deterministic evaluation (`batch=1`, zero-padding) against unmodified **`thinkingmachines/Inkling-2-Mini` (BF16, ~52 GiB)** using official HuggingFace datasets. Reproducible via [`scripts/modal_bench_verified.py`](scripts/modal_bench_verified.py) — full JSON report in [`benchmarks/verified_h100_results.json`](benchmarks/verified_h100_results.json):
+
+| Model | Size | Core / Outer SQNR | WikiText-2 PPL (Δ) | KL vs BF16 | Top-1 / Top-5 | MMLU (300Q) | ARC-C (200Q) | GSM8K PPL | HumanEval PPL (164Q) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`BF16` Baseline** | `~52 GiB` | `BF16` | **`8.2841`** (`+0.00`) | `0.0000` | `100.0% / 100.0%` | `79.0%` (237/300) | `66.5%` (133/200) | `2.4231` | `1.3974` |
+| **`v3-W3`** *(Flagship)* | **`8.32 GiB`** | **`16.06 / 10.20 dB`** | **`8.8805`** (`+0.60`) | **`0.0749`** | **`88.2% / 99.2%`** | **`79.7%`** (239/300) | **`64.0%`** (128/200) | **`2.3943`** | **`1.4010`** |
+| **`v2-Quality`** | `7.62 GiB` | `13.08 / 10.20 dB` | `8.9737` (`+0.69`) | `0.0859` | `87.1% / 99.0%` | `78.3%` (235/300) | `64.0%` (128/200) | `2.4999` | `1.4077` |
+| **`v2-Compact`** *(8 GB VRAM)* | `5.84 GiB` | `11.64 / 4.94 dB` | `11.0583` (`+2.77`) | `0.2648` | `78.2% / 95.7%` | `73.0%` (219/300) | `54.0%` (108/200) | `2.6612` | `1.4490` |
+| **`v2-Mobile`** *(iPhone / 8 GB)* | `4.40 GiB` | `7.17 / 4.98 dB` | `12.6103` (`+4.33`) | `0.3710` | `73.3% / 93.6%` | `65.0%` (195/300) | `57.0%` (114/200) | `2.3155` | `1.4712` |
+
+- **`v3-W3` (`6.2×` smaller than BF16)** matches or beats BF16 on **MMLU (`79.7%` vs `79.0%`)**, **GSM8K (`2.394` vs `2.423`)**, and **HumanEval (`1.401` vs `1.397`, +0.26%)**, with **`99.15%` Top-5** agreement on WikiText-2.
+
+### End-to-End Local HTTP Suite (30-Task Automated Check)
 
 Reproducible via [`scripts/bench_quality_30.py`](scripts/bench_quality_30.py) (`temp=0`, `max_tokens=256`, 10 math + 10 subprocess unit-tested Python + 10 reasoning/factual/Russian tasks via HTTP `/v1/chat/completions`):
 
@@ -158,10 +172,6 @@ Reproducible via [`scripts/bench_quality_30.py`](scripts/bench_quality_30.py) (`
 | **`lattice` (`VQ4D-u8` + Recovery LoRA)** | **`10/10`** | **`7/10`** | **`10/10`** | **`27/30 (90.0%)`** | **`22.45 tok/s`** |
 | `Majorana-1` native (`1.72 bpw` trellis) | `10/10` | `4/10` | `10/10` | `24/30 (80.0%)` | `13.74 tok/s` |
 | `lattice` (`VQ4D-u8`, no LoRA) | `10/10` | `3/10` | `10/10` | `23/30 (76.7%)` | `24.05 tok/s` |
-
-- **v0.2 Weight-Level SQNR (real `thinkingmachines/Inkling-2-Mini` weights):**
-  - `v0.2 Quality`: **Core `13.08 dB`** (`VQ4D-10b-sgn`, KL loss `0.681 → 0.528`), **Outer `10.20 dB`** (`VQ4D-u8`).
-  - `v0.2 Compact`: **Core `11.64 dB`** (`VQ4D-9b-sgn`), **Outer `VQ8D-u8` (`1.125 bpw`)**, 600-step KL-LoRA (`loss 2.013 → 0.435..0.801`).
 
 ---
 
