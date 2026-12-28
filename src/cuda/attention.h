@@ -114,9 +114,16 @@ static void attention(Command *cmd, Buffer *q, Buffer *r, Buffer *sink, Buffer *
         if (q8) { s=ks->gpu+kso; t=vs->gpu+vso; }
     }
     DevPtr x=k->gpu+ko,y=v->gpu+vo;
-    void *args[]={&q->gpu,&rel,&bias,&g,&tab,&x,&y,&s,&t,&out->gpu,&pos,&cap,&window,&key,&val,&b,&cmd->rows};
     RUN(start_timer(d));
-    RUN(d->api.cuLaunchKernel(d->attention,b*24,1,1,512,1,1,0,d->stream,args,NULL));
+    if (!draft && cmd->rows.n > 0 && b <= 4 && d->attn_split_buf) {
+        void *sargs[]={&q->gpu,&rel,&bias,&tab,&x,&y,&s,&t,&d->attn_split_buf,&pos,&cap,&window,&cmd->rows};
+        RUN(d->api.cuLaunchKernel(d->attn_split,b*24*8,1,1,256,1,1,0,d->stream,sargs,NULL));
+        void *margs[]={&d->attn_split_buf,&g,&out->gpu};
+        RUN(d->api.cuLaunchKernel(d->attn_merge,b*24,1,1,128,1,1,0,d->stream,margs,NULL));
+    } else {
+        void *args[]={&q->gpu,&rel,&bias,&g,&tab,&x,&y,&s,&t,&out->gpu,&pos,&cap,&window,&key,&val,&b,&cmd->rows};
+        RUN(d->api.cuLaunchKernel(d->attention,b*24,1,1,512,1,1,0,d->stream,args,NULL));
+    }
     RUN(stop_timer(d));
     RUN(publish(d,out,0,b*3072*4));
 }

@@ -232,3 +232,93 @@ KERNEL void ink_attention(const float *q, const float *r, const float *sink,
     unsigned dst=i*128+tid();
     out[dst]=(num/total)*(draft ? 1 : 1/(1+exponential(-gate[dst])));
 }
+
+// Split-K Decode Attention: 8 splits x 24 heads = 192 blocks for B=1 (fills all 132 SMs on H100!).
+// Each split runs 8 warps (256 threads) -> 64 warps per query head in parallel.
+KERNEL void ink_attention_splitk(const float *q, const float *r, const float *sink,
+                                 const float *table, const Byte *kc, const Byte *vc,
+                                 const Half *ks, const Half *vs, float *split_buf,
+                                 unsigned pos, unsigned cap, unsigned window, DecodeRows rows) {
+    __attribute__((shared)) float mx[8], den[8], part[8][128];
+    unsigned blk=block(), sp=blk&7u, i=blk>>3u;
+    unsigned lane=tid()&31u, warp=tid()>>5u;
+    unsigned p=pos+i/24u, head=(i%24u)/3u;
+    if (rows.n) {
+        unsigned row=i/24u;
+        p=rows.live->pos[row];
+        kc=(const Byte*)history_addr(rows,0,row);
+        vc=(const Byte*)history_addr(rows,1,row);
+        ks=(const Half*)history_addr(rows,2,row);
+        vs=(const Half*)history_addr(rows,3,row);
+    }
+    unsigned lo=window && p+1>window ? p+1-window : 0;
+    unsigned length=p+1-lo;
+    float m=-__builtin_inff(), l=0, acc[4]={}, query[4];
+    if (sp==0 && warp==0) { m=sink[i]; l=1; }
+    for (unsigned j=0;j<4;j++) query[j]=q[i*128+lane+32*j];
+    float rel=(lane<16) ? r[i*16+lane] : 0;
+    unsigned g_warp = sp*8u + warp;
+    unsigned cell=(unsigned)(((U64)lo+g_warp)%cap);
+    unsigned step=cap>=64u ? 64u : 64u%cap;
+    for (U64 n=g_warp; n<length; n+=64u) {
+        U64 index=(U64)cell*8u+head;
+        cell=cell>=cap-step ? cell-(cap-step) : cell+step;
+        float k_sc = ks ? unpack16(ks[index]) : 1.0f;
+        float dot=0;
+        U64 base_off = index*128u + lane;
+        #pragma unroll
+        for (unsigned j=0;j<4;j++) {
+            U64 off=base_off+32u*j;
+            float key = !ks ? unpack16(((const Half*)kc)[off]) : float(kc[off])*k_sc;
+            dot += query[j]*key;
+        }
+        float score=warp_sum(dot)*0.0883883476483f;
+        unsigned dist=p-lo-unsigned(n);
+        if (dist<1024u) score+=warp_sum(lane<16 ? rel*table[lane*1024u+dist] : 0);
+        float next=larger(m,score), corr=exponential(m-next), weight=exponential(score-next);
+        l=l*corr+weight;
+        float v_sc = vs ? unpack16(vs[index]) : 1.0f;
+        float vw = weight * v_sc;
+        #pragma unroll
+        for (unsigned j=0;j<4;j++) {
+            U64 off=base_off+32u*j;
+            float val = !ks ? unpack16(((const Half*)vc)[off]) : float(vc[off]);
+            acc[j]=acc[j]*corr + (!ks ? val*weight : val*vw);
+        }
+        m=next;
+    }
+    if (!lane) { mx[warp]=m; den[warp]=l; }
+    for (unsigned j=0;j<4;j++) part[warp][lane+32*j]=acc[j];
+    asm volatile("bar.sync 0;" ::: "memory");
+    if (tid()>=128u) return;
+    float maximum=mx[0], num=0, total=0;
+    #pragma unroll
+    for (int j=1;j<8;j++) maximum=larger(maximum,mx[j]);
+    #pragma unroll
+    for (int j=0;j<8;j++) {
+        float f=(mx[j] > -1e30f) ? exponential(mx[j]-maximum) : 0.0f;
+        total+=den[j]*f;
+        num+=part[j][tid()]*f;
+    }
+    float *slot = split_buf + ((U64)i * 8u + sp) * 130u;
+    if (tid()==0) { slot[0]=maximum; slot[1]=total; }
+    slot[2+tid()] = num;
+}
+
+KERNEL void ink_attention_merge(const float *split_buf, const float *gate, float *out) {
+    unsigned i=block(), t=tid();
+    const float *base = split_buf + (U64)i * 8u * 130u;
+    float maximum = base[0];
+    #pragma unroll
+    for (unsigned sp=1; sp<8; ++sp) maximum = larger(maximum, base[sp*130u]);
+    float total = 0.0f, num = 0.0f;
+    #pragma unroll
+    for (unsigned sp=0; sp<8; ++sp) {
+        float ms = base[sp*130u];
+        float f = (ms > -1e30f) ? exponential(ms - maximum) : 0.0f;
+        total += base[sp*130u + 1] * f;
+        num   += base[sp*130u + 2 + t] * f;
+    }
+    unsigned dst = i*128u + t;
+    out[dst] = (num / total) * (1.0f / (1.0f + exponential(-gate[dst])));
+}

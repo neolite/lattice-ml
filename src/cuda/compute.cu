@@ -128,6 +128,51 @@ KERNEL void gemv(const Byte *w, const float *x, float *y, unsigned m, unsigned k
     if (!(tid() & 31)) y[i] = add ? y[i] + v : v;
 }
 
+// Tiled 8-token Q8_0 GEMM for fast prefill: reads each Q8_0 weight block ONCE across 8 tokens in registers (8x less weight traffic!).
+KERNEL void gemm_q8_tile8(const Byte *w, const float *x, float *y, unsigned m, unsigned k,
+                          unsigned batch, unsigned add) {
+    unsigned r_tiles = (m + 7u) >> 3u;
+    unsigned blk = block();
+    unsigned bt = blk / r_tiles;
+    unsigned rt = blk - bt * r_tiles;
+    unsigned r = rt * 8u + (tid() >> 5u);
+    if (r >= m) return;
+    unsigned b0 = bt * 8u;
+    unsigned nb = (b0 + 8u <= batch) ? 8u : (batch - b0);
+    unsigned lane = tid() & 31u, sub = (lane & 7u) * 4u;
+    const Byte *row = w + (U64)r * (k / 32u) * 34u;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (unsigned bi = lane >> 3u; bi < k / 32u; bi += 4u) {
+        const Byte *p = row + bi * 34u;
+        float scale;
+        asm("cvt.f32.f16 %0, %1;" : "=f"(scale) : "h"(*reinterpret_cast<const unsigned short *>(p)));
+        const unsigned short *p16 = reinterpret_cast<const unsigned short *>(p + 2u + sub);
+        unsigned w01 = p16[0], w23 = p16[1];
+        float fw0 = (float)(Byte)(w01 & 0xFFu) * scale;
+        float fw1 = (float)(Byte)(w01 >> 8)    * scale;
+        float fw2 = (float)(Byte)(w23 & 0xFFu) * scale;
+        float fw3 = (float)(Byte)(w23 >> 8)    * scale;
+        unsigned x_off = bi * 32u + sub;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            if (j < nb) {
+                cu_f4 xv = *reinterpret_cast<const cu_f4 *>(x + (U64)(b0 + j) * k + x_off);
+                acc[j] += fw0 * xv[0] + fw1 * xv[1] + fw2 * xv[2] + fw3 * xv[3];
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        if (j < nb) {
+            float v = warp_sum(acc[j]);
+            if (lane == 0u) {
+                U64 oi = (U64)(b0 + j) * m + r;
+                y[oi] = add ? y[oi] + v : v;
+            }
+        }
+    }
+}
+
 KERNEL void expert_gu(const Byte *base, const int *ids, const float *x, float *h,
                       unsigned d, unsigned ff, unsigned top, float gc, float uc, U64 blob, U64 count) {
     unsigned i = block() * 8 + tid() / 32;

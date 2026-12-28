@@ -61,10 +61,11 @@ struct Device {
     unsigned force_group, tensor_moe;
     Kernel gguf_single, gguf_projection, gguf_q4k, gguf_gu, gguf_down;
     Kernel greedy, state_mix, controller_down, controller_blend, controller_norm, post_conv;
-    Kernel queries, kv, rope, attention;
+    Kernel queries, kv, rope, attention, attn_split, attn_merge;
+    DevPtr attn_split_buf;
     double freq[64];
     float base;
-    Kernel scores, top8, gemv, norm, swiglu, gu, down, rms_gemv;
+    Kernel scores, top8, gemv, gemm_q8_t8, norm, swiglu, gu, down, rms_gemv;
     Kernel vq4d_in, vq4d_gu, vq4d_mid, vq4d_dn, vq4d_out;
     Kernel vq4d9b_gu, vq4d9b_dn, vq4d10b_gu, vq4d10b_dn, vq8du8_gu, vq8du8_dn, vq8d11b_gu, vq8d11b_dn, vq4d12b_gu, vq4d12b_dn;
     size_t readback;
@@ -134,6 +135,7 @@ void ink_cuda_destroy(Device *d) {
         if (d->begin) d->api.cuEventDestroy_v2(d->begin);
         if (d->end) d->api.cuEventDestroy_v2(d->end);
         if (d->scratch) d->api.cuMemFree_v2(d->scratch);
+        if (d->attn_split_buf) d->api.cuMemFree_v2(d->attn_split_buf);
         if (d->module) d->api.cuModuleUnload(d->module);
         if (d->stream) d->api.cuStreamDestroy_v2(d->stream);
         d->api.cuCtxDestroy_v2(d->ctx);
@@ -202,9 +204,12 @@ Device *ink_cuda_create(uint64_t budget, DeviceInfo *info) {
     CHECK(cuModuleGetFunction(&d->kv, d->module, "ink_kv"));
     CHECK(cuModuleGetFunction(&d->rope, d->module, "draft_rope"));
     CHECK(cuModuleGetFunction(&d->attention, d->module, "ink_attention"));
+    CHECK(cuModuleGetFunction(&d->attn_split, d->module, "ink_attention_splitk"));
+    CHECK(cuModuleGetFunction(&d->attn_merge, d->module, "ink_attention_merge"));
     CHECK(cuModuleGetFunction(&d->scores, d->module, "router_scores"));
     CHECK(cuModuleGetFunction(&d->top8, d->module, "router_top8"));
     CHECK(cuModuleGetFunction(&d->gemv, d->module, "gemv"));
+    CHECK(cuModuleGetFunction(&d->gemm_q8_t8, d->module, "gemm_q8_tile8"));
     CHECK(cuModuleGetFunction(&d->rms_gemv, d->module, "rms_gemv"));
     CHECK(cuModuleGetFunction(&d->norm, d->module, "rmsnorm"));
     CHECK(cuModuleGetFunction(&d->swiglu, d->module, "swiglu"));
@@ -232,7 +237,8 @@ Device *ink_cuda_create(uint64_t budget, DeviceInfo *info) {
     if (budget && budget < d->limit) d->limit = budget;
     if (d->limit < SCORE_BYTES) goto fail;
     CHECK(cuMemAlloc_v2(&d->scratch, SCORE_BYTES));
-    d->used = SCORE_BYTES;
+    CHECK(cuMemAlloc_v2(&d->attn_split_buf, 4 * 24 * 8 * 130 * sizeof(float)));
+    d->used = SCORE_BYTES + 4 * 24 * 8 * 130 * sizeof(float);
     info->budget = d->limit;
     info->allocated = d->used;
     return d;
@@ -451,7 +457,14 @@ static void gemv(Command *cmd, Buffer *w, Buffer *x, size_t xo, Buffer *y, size_
     RUN(upload(d,x,xo,xb));
     if (add) RUN(upload(d,y,yo,yb));
     RUN(start_timer(d));
-    RUN(launch(d,d->gemv,(rows+7)/8,args));
+    if (!bf16 && batch >= 4) {
+        void *targs[] = { &w->gpu, &in, &out, &m, &k, &batch, &add };
+        unsigned r_tiles = (m + 7u) / 8u;
+        unsigned b_tiles = (batch + 7u) / 8u;
+        RUN(launch(d, d->gemm_q8_t8, r_tiles * b_tiles, targs));
+    } else {
+        RUN(launch(d,d->gemv,(rows+7)/8,args));
+    }
     RUN(stop_timer(d));
     RUN(publish(d,y,yo,yb));
 }
