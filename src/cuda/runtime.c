@@ -66,7 +66,7 @@ struct Device {
     float base;
     Kernel scores, top8, gemv, norm, swiglu, gu, down, rms_gemv;
     Kernel vq4d_in, vq4d_gu, vq4d_mid, vq4d_dn, vq4d_out;
-    Kernel vq4d9b_gu, vq4d9b_dn, vq4d10b_gu, vq4d10b_dn, vq8du8_gu, vq8du8_dn, vq8d11b_gu, vq8d11b_dn;
+    Kernel vq4d9b_gu, vq4d9b_dn, vq4d10b_gu, vq4d10b_dn, vq8du8_gu, vq8du8_dn, vq8d11b_gu, vq8d11b_dn, vq4d12b_gu, vq4d12b_dn;
     size_t readback;
     uint64_t sequence;
     Event begin, end;
@@ -223,6 +223,8 @@ Device *ink_cuda_create(uint64_t budget, DeviceInfo *info) {
     CHECK(cuModuleGetFunction(&d->vq8du8_dn, d->module, "vq8du8_moe_gemv_dn_top8_f32"));
     CHECK(cuModuleGetFunction(&d->vq8d11b_gu, d->module, "vq8d11b_moe_gemv_gu_top8_f32"));
     CHECK(cuModuleGetFunction(&d->vq8d11b_dn, d->module, "vq8d11b_moe_gemv_dn_top8_f32"));
+    CHECK(cuModuleGetFunction(&d->vq4d12b_gu, d->module, "vq4d12b_moe_gemv_gu_top8_f32"));
+    CHECK(cuModuleGetFunction(&d->vq4d12b_dn, d->module, "vq4d12b_moe_gemv_dn_top8_f32"));
 #endif
     CHECK(cuMemGetInfo_v2(&room, &total));
     d->profile_enabled = getenv("INKLING_CUDA_PROFILE")!=NULL;
@@ -686,7 +688,9 @@ void ink_cuda_cmd_majorana_vq2_moe_top8_b(
         : (n_exp * (size_t)N_FF * ((size_t)D >> 4) * sizeof(uint32_t));
     const size_t h_sz = (vq_mode == 1u)
         ? (n_exp * (size_t)N_FF * ((size_t)D >> 7) * sizeof(uint32_t))
-        : ((vq_mode == 2u || vq_mode == 4u) ? (n_exp * (size_t)N_FF * ((size_t)D >> 7) * 2u * sizeof(uint32_t)) : 0u);
+        : ((vq_mode == 2u || vq_mode == 4u)
+            ? (n_exp * (size_t)N_FF * ((size_t)D >> 7) * 2u * sizeof(uint32_t))
+            : ((vq_mode == 5u) ? (n_exp * (size_t)N_FF * ((size_t)D >> 7) * 4u * sizeof(uint32_t)) : 0u));
 
     DevPtr wg = vq_buf->gpu;
     DevPtr wu = vq_buf->gpu + w_sz;
@@ -708,7 +712,7 @@ void ink_cuda_cmd_majorana_vq2_moe_top8_b(
         void *args[] = { &wg, &sg, &wu, &su, &vq_lut->gpu, &router_ids->gpu, &x_rot_g->gpu, &x_rot_u->gpu, &z_g->gpu, &z_u->gpu, &N_FF, &D, &top_k, &B };
         if (d->api.cuLaunchKernel(d->vq8du8_gu, N_FF >> 4u, top_k * 2u, B, 64, 1, 1, 0, d->stream, args, NULL)) { cmd->error = -1; return; }
     } else {
-        Kernel k = (vq_mode == 1u) ? d->vq4d9b_gu : ((vq_mode == 2u) ? d->vq4d10b_gu : d->vq8d11b_gu);
+        Kernel k = (vq_mode == 1u) ? d->vq4d9b_gu : ((vq_mode == 2u) ? d->vq4d10b_gu : ((vq_mode == 4u) ? d->vq8d11b_gu : d->vq4d12b_gu));
         unsigned blk_sz = (vq_mode == 4u) ? 64u : 128u;
         void *args[] = { &wg, &hg, &sg, &wu, &hu, &su, &vq_lut->gpu, &router_ids->gpu, &x_rot_g->gpu, &x_rot_u->gpu, &z_g->gpu, &z_u->gpu, &N_FF, &D, &top_k, &B };
         if (d->api.cuLaunchKernel(k, N_FF >> 4u, top_k * 2u, B, blk_sz, 1, 1, 0, d->stream, args, NULL)) { cmd->error = -1; return; }
@@ -723,7 +727,7 @@ void ink_cuda_cmd_majorana_vq2_moe_top8_b(
         void *args[] = { &wd, &sd, &vq_lut->gpu, &router_ids->gpu, &h_rot->gpu, &z_d->gpu, &D, &N_FF, &top_k, &B };
         if (d->api.cuLaunchKernel(d->vq8du8_dn, D >> 4u, top_k, B, 64, 1, 1, 0, d->stream, args, NULL)) { cmd->error = -1; return; }
     } else {
-        Kernel k = (vq_mode == 1u) ? d->vq4d9b_dn : ((vq_mode == 2u) ? d->vq4d10b_dn : d->vq8d11b_dn);
+        Kernel k = (vq_mode == 1u) ? d->vq4d9b_dn : ((vq_mode == 2u) ? d->vq4d10b_dn : ((vq_mode == 4u) ? d->vq8d11b_dn : d->vq4d12b_dn));
         unsigned blk_sz = (vq_mode == 4u) ? 64u : 128u;
         void *args[] = { &wd, &hd, &sd, &vq_lut->gpu, &router_ids->gpu, &h_rot->gpu, &z_d->gpu, &D, &N_FF, &top_k, &B };
         if (d->api.cuLaunchKernel(k, D >> 4u, top_k, B, blk_sz, 1, 1, 0, d->stream, args, NULL)) { cmd->error = -1; return; }

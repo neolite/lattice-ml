@@ -1223,6 +1223,8 @@ pub const MajoranaState = struct {
                             (n_exp * INTER * (HIDDEN / 128) * 4)
                         else if (mode == 2 or mode == 4)
                             (n_exp * INTER * (HIDDEN / 128) * 8)
+                        else if (mode == 5)
+                            (n_exp * INTER * (HIDDEN / 128) * 16)
                         else
                             0;
                         const vq_bytes: usize = 3 * (w_sz + h_sz + s_sz);

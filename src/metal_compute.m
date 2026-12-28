@@ -84,6 +84,8 @@ struct MetalCompute {
     id<MTLComputePipelineState> pso_majorana_vq8du8_dn;
     id<MTLComputePipelineState> pso_majorana_vq8d11b_gu;
     id<MTLComputePipelineState> pso_majorana_vq8d11b_dn;
+    id<MTLComputePipelineState> pso_majorana_vq4d12b_gu;
+    id<MTLComputePipelineState> pso_majorana_vq4d12b_dn;
     id<MTLComputePipelineState> pso_majorana_moe_gemv_fp16;
     id<MTLComputePipelineState> pso_majorana_moe_gemm_grp;
     id<MTLComputePipelineState> pso_majorana_moe_gemm_grp_mma;
@@ -526,6 +528,8 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
         ADD_PSO(pso_majorana_vq8du8_dn,     "majorana_vq8du8_gemv_dn_top8_b_f32", 64);
         ADD_PSO(pso_majorana_vq8d11b_gu,    "majorana_vq8d11b_gemv_gu_top8_b_f32", 64);
         ADD_PSO(pso_majorana_vq8d11b_dn,    "majorana_vq8d11b_gemv_dn_top8_b_f32", 64);
+        ADD_PSO(pso_majorana_vq4d12b_gu,    "majorana_vq4d12b_gemv_gu_top8_b_f32", 128);
+        ADD_PSO(pso_majorana_vq4d12b_dn,    "majorana_vq4d12b_gemv_dn_top8_b_f32", 128);
         ADD_PSO(pso_majorana_moe_gemv_fp16, "majorana_moe_gemv_top8_b_fp16", 256);
         ADD_PSO(pso_majorana_moe_gemm_grp,  "majorana_moe_gemm_grouped_f32", 256);
         ADD_PSO(pso_majorana_moe_gemm_grp_mma, "majorana_moe_gemm_grouped_mma_f32", 128);
@@ -867,6 +871,7 @@ MetalCompute* mc_create_from_source(const char* metal_source_utf8, size_t source
             !mc->pso_majorana_vq4d10b_gu || !mc->pso_majorana_vq4d10b_dn ||
             !mc->pso_majorana_vq8du8_gu || !mc->pso_majorana_vq8du8_dn ||
             !mc->pso_majorana_vq8d11b_gu || !mc->pso_majorana_vq8d11b_dn ||
+            !mc->pso_majorana_vq4d12b_gu || !mc->pso_majorana_vq4d12b_dn ||
             !mc->pso_mlx_q4_g64 || !mc->pso_mlx_q4_g64_b || !mc->pso_mlx_q4_g64_mma ||
             !mc->pso_argmax_conf || !mc->router_scratch || !mc->argmax_scratch || !mc->attn_splitk_scratch) {
             mc_destroy(mc);
@@ -1014,6 +1019,8 @@ void mc_destroy(MetalCompute* mc) {
         mc->pso_majorana_vq8du8_dn = nil;
         mc->pso_majorana_vq8d11b_gu = nil;
         mc->pso_majorana_vq8d11b_dn = nil;
+        mc->pso_majorana_vq4d12b_gu = nil;
+        mc->pso_majorana_vq4d12b_dn = nil;
         mc->pso_majorana_moe_gemv_fp16 = nil;
         mc->pso_majorana_moe_gemm_grp = nil;
         mc->pso_majorana_moe_gemm_grp_mma = nil;
@@ -2884,7 +2891,9 @@ void mc_cmd_majorana_vq2_moe_top8_b(
         : (n_experts * (size_t)N_FF * ((size_t)D >> 4) * sizeof(uint32_t));
     const size_t h_sz = (vq_mode == 1u)
         ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * sizeof(uint32_t))
-        : ((vq_mode == 2u || vq_mode == 4u) ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * 2u * sizeof(uint32_t)) : 0u);
+        : ((vq_mode == 2u || vq_mode == 4u)
+            ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * 2u * sizeof(uint32_t))
+            : ((vq_mode == 5u) ? (n_experts * (size_t)N_FF * ((size_t)D >> 7) * 4u * sizeof(uint32_t)) : 0u));
     const size_t h_base = 3u * w_sz;
     const size_t s_base = 3u * (w_sz + h_sz);
     id<MTLBuffer> meta_buf = router_ids->buf;
@@ -2924,7 +2933,8 @@ void mc_cmd_majorana_vq2_moe_top8_b(
                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
             id<MTLComputePipelineState> pso_gu = (vq_mode == 1u) ? cmd->mc->pso_majorana_vq4d9b_gu
-                                               : ((vq_mode == 2u) ? cmd->mc->pso_majorana_vq4d10b_gu : cmd->mc->pso_majorana_vq8d11b_gu);
+                                               : ((vq_mode == 2u) ? cmd->mc->pso_majorana_vq4d10b_gu
+                                               : ((vq_mode == 4u) ? cmd->mc->pso_majorana_vq8d11b_gu : cmd->mc->pso_majorana_vq4d12b_gu));
             NSUInteger tg_sz = (vq_mode == 4u) ? 64u : 128u;
             [cmd->enc setComputePipelineState:pso_gu];
             [cmd->enc setBuffer:vq_buf->buf offset:0 atIndex:0];
@@ -2974,7 +2984,8 @@ void mc_cmd_majorana_vq2_moe_top8_b(
                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
             id<MTLComputePipelineState> pso_dn = (vq_mode == 1u) ? cmd->mc->pso_majorana_vq4d9b_dn
-                                               : ((vq_mode == 2u) ? cmd->mc->pso_majorana_vq4d10b_dn : cmd->mc->pso_majorana_vq8d11b_dn);
+                                               : ((vq_mode == 2u) ? cmd->mc->pso_majorana_vq4d10b_dn
+                                               : ((vq_mode == 4u) ? cmd->mc->pso_majorana_vq8d11b_dn : cmd->mc->pso_majorana_vq4d12b_dn));
             NSUInteger tg_sz = (vq_mode == 4u) ? 64u : 128u;
             [cmd->enc setComputePipelineState:pso_dn];
             [cmd->enc setBuffer:vq_buf->buf offset:2u * w_sz atIndex:0];
