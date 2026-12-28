@@ -31,5 +31,6 @@ jobs:
 
       - name: Verify VQ4D-u8 quantizer self-test (FWHT + AoSoA16 + SQNR)
         run: |
-          python3 -m pip install --quiet numpy
-          python3 scripts/quantize_vq4d.py --self-test
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --quiet numpy
+          /tmp/ci-venv/bin/python scripts/quantize_vq4d.py --self-test
