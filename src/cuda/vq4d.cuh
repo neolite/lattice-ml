@@ -712,3 +712,138 @@ KERNEL void vq8du8_moe_gemv_dn_top8_f32(
         z_d[(U64)slot_idx * M + row] = red[r_local][0] + red[r_local][1];
     }
 }
+
+// Mode 4: VQ8D-11b-sgn Gate + Up (float4[2048] = 32 KB SRAM, 1.500 bpw, Block: 64)
+KERNEL void vq8d11b_moe_gemv_gu_top8_f32(
+    const unsigned *w_g, const unsigned *h_g, const unsigned short *s_g,
+    const unsigned *w_u, const unsigned *h_u, const unsigned short *s_u,
+    const unsigned short *lut_in, // [8192] f16 = 1024 * 8 f16 -> 2048 float4 (32 KB)
+    const unsigned *router_ids,
+    const float *x_rot_g, const float *x_rot_u,
+    float *z_g, float *z_u,
+    unsigned M, unsigned K, unsigned top_k, unsigned B
+) {
+    __attribute__((shared)) static vq_f4 sm_lut[2048];
+    const unsigned t = tid();
+    #pragma unroll
+    for (unsigned i = 0u; i < 32u; ++i) sm_lut[i * 64u + t] = vq_load_f16x4(lut_in + (i * 64u + t) * 4u);
+    vq_sync();
+
+    const unsigned tr     = block();
+    const unsigned by     = vq_block_y();
+    const unsigned is_up  = (by >= top_k) ? 1u : 0u;
+    const unsigned k_slot = is_up ? (by - top_k) : by;
+    const unsigned b      = vq_block_z();
+    if (b >= B || k_slot >= top_k) return;
+
+    const unsigned r_local  = t & 15u;
+    const unsigned c_lane   = t >> 4u;
+    const unsigned row      = tr * 16u + r_local;
+    const unsigned slot_idx = b * top_k + k_slot;
+    const unsigned eid      = router_ids[slot_idx];
+
+    const unsigned n_tiles = M >> 4u;
+    const unsigned k32     = K >> 5u;
+    const unsigned k128    = K >> 7u;
+
+    const U64 tile_idx = (U64)eid * n_tiles + tr;
+    const unsigned *w_tile       = (is_up ? w_u : w_g) + tile_idx * k32 * 16ull;
+    const unsigned *h_tile       = (is_up ? h_u : h_g) + tile_idx * (k128 * 2u) * 16ull;
+    const unsigned short *s_tile = (is_up ? s_u : s_g) + tile_idx * k128 * 16ull;
+    const vq_f4 *x4              = (const vq_f4 *)((is_up ? x_rot_u : x_rot_g) + (U64)slot_idx * K);
+
+    float acc = 0.0f;
+    for (unsigned blk = 0u; blk < k128; ++blk) {
+        const unsigned w_idx = blk * 4u + c_lane;
+        const unsigned pack  = w_tile[w_idx * 16u + r_local];
+        const unsigned hi32  = h_tile[(blk * 2u + (c_lane >> 1u)) * 16u + r_local];
+        const unsigned hi    = (hi32 >> ((c_lane & 1u) * 16u)) & 0xFFFFu;
+        const float sc       = vq_f16_to_f32(s_tile[blk * 16u + r_local]);
+        const unsigned xb    = w_idx * 8u;
+
+        unsigned i0 = (((pack       ) & 0xFFu) | ((hi & 0x0003u) << 8u)) * 2u;
+        unsigned i1 = (((pack >>  8u) & 0xFFu) | ((hi & 0x0030u) << 4u)) * 2u;
+        unsigned i2 = (((pack >> 16u) & 0xFFu) | ((hi & 0x0300u)      )) * 2u;
+        unsigned i3 = (((pack >> 24u) & 0xFFu) | ((hi & 0x3000u) >> 4u)) * 2u;
+        float d0 = vq_dot4(x4[xb + 0u], sm_lut[i0]) + vq_dot4(x4[xb + 1u], sm_lut[i0 + 1u]);
+        float d1 = vq_dot4(x4[xb + 2u], sm_lut[i1]) + vq_dot4(x4[xb + 3u], sm_lut[i1 + 1u]);
+        float d2 = vq_dot4(x4[xb + 4u], sm_lut[i2]) + vq_dot4(x4[xb + 5u], sm_lut[i2 + 1u]);
+        float d3 = vq_dot4(x4[xb + 6u], sm_lut[i3]) + vq_dot4(x4[xb + 7u], sm_lut[i3 + 1u]);
+        float sum = ((hi & 0x0004u) ? -d0 : d0) + ((hi & 0x0040u) ? -d1 : d1)
+                  + ((hi & 0x0400u) ? -d2 : d2) + ((hi & 0x4000u) ? -d3 : d3);
+        acc += sum * sc;
+    }
+
+    acc += vq_shfl_xor(acc, 16u);
+    __attribute__((shared)) static float red[16][2];
+    if ((c_lane & 1u) == 0u) red[r_local][c_lane >> 1u] = acc;
+    vq_sync();
+    if (c_lane == 0u && row < M) {
+        (is_up ? z_u : z_g)[(U64)slot_idx * M + row] = red[r_local][0] + red[r_local][1];
+    }
+}
+
+// Mode 4: VQ8D-11b-sgn Down (float4[2048] = 32 KB SRAM, Block: 64)
+KERNEL void vq8d11b_moe_gemv_dn_top8_f32(
+    const unsigned *w_d, const unsigned *h_d, const unsigned short *s_d,
+    const unsigned short *lut_in,
+    const unsigned *router_ids, const float *h_rot, float *z_d,
+    unsigned M, unsigned K, unsigned top_k, unsigned B
+) {
+    __attribute__((shared)) static vq_f4 sm_lut[2048];
+    const unsigned t = tid();
+    #pragma unroll
+    for (unsigned i = 0u; i < 32u; ++i) sm_lut[i * 64u + t] = vq_load_f16x4(lut_in + (i * 64u + t) * 4u);
+    vq_sync();
+
+    const unsigned tr     = block();
+    const unsigned k_slot = vq_block_y();
+    const unsigned b      = vq_block_z();
+    if (b >= B || k_slot >= top_k) return;
+
+    const unsigned r_local  = t & 15u;
+    const unsigned c_lane   = t >> 4u;
+    const unsigned row      = tr * 16u + r_local;
+    const unsigned slot_idx = b * top_k + k_slot;
+    const unsigned eid      = router_ids[slot_idx];
+
+    const unsigned n_tiles = M >> 4u;
+    const unsigned k32     = K >> 5u;
+    const unsigned k128    = K >> 7u;
+
+    const U64 tile_idx = (U64)eid * n_tiles + tr;
+    const unsigned *w_tile       = w_d + tile_idx * k32 * 16ull;
+    const unsigned *h_tile       = h_d + tile_idx * (k128 * 2u) * 16ull;
+    const unsigned short *s_tile = s_d + tile_idx * k128 * 16ull;
+    const vq_f4 *x4              = (const vq_f4 *)(h_rot + (U64)slot_idx * K);
+
+    float acc = 0.0f;
+    for (unsigned blk = 0u; blk < k128; ++blk) {
+        const unsigned w_idx = blk * 4u + c_lane;
+        const unsigned pack  = w_tile[w_idx * 16u + r_local];
+        const unsigned hi32  = h_tile[(blk * 2u + (c_lane >> 1u)) * 16u + r_local];
+        const unsigned hi    = (hi32 >> ((c_lane & 1u) * 16u)) & 0xFFFFu;
+        const float sc       = vq_f16_to_f32(s_tile[blk * 16u + r_local]);
+        const unsigned xb    = w_idx * 8u;
+
+        unsigned i0 = (((pack       ) & 0xFFu) | ((hi & 0x0003u) << 8u)) * 2u;
+        unsigned i1 = (((pack >>  8u) & 0xFFu) | ((hi & 0x0030u) << 4u)) * 2u;
+        unsigned i2 = (((pack >> 16u) & 0xFFu) | ((hi & 0x0300u)      )) * 2u;
+        unsigned i3 = (((pack >> 24u) & 0xFFu) | ((hi & 0x3000u) >> 4u)) * 2u;
+        float d0 = vq_dot4(x4[xb + 0u], sm_lut[i0]) + vq_dot4(x4[xb + 1u], sm_lut[i0 + 1u]);
+        float d1 = vq_dot4(x4[xb + 2u], sm_lut[i1]) + vq_dot4(x4[xb + 3u], sm_lut[i1 + 1u]);
+        float d2 = vq_dot4(x4[xb + 4u], sm_lut[i2]) + vq_dot4(x4[xb + 5u], sm_lut[i2 + 1u]);
+        float d3 = vq_dot4(x4[xb + 6u], sm_lut[i3]) + vq_dot4(x4[xb + 7u], sm_lut[i3 + 1u]);
+        float sum = ((hi & 0x0004u) ? -d0 : d0) + ((hi & 0x0040u) ? -d1 : d1)
+                  + ((hi & 0x0400u) ? -d2 : d2) + ((hi & 0x4000u) ? -d3 : d3);
+        acc += sum * sc;
+    }
+
+    acc += vq_shfl_xor(acc, 16u);
+    __attribute__((shared)) static float red[16][2];
+    if ((c_lane & 1u) == 0u) red[r_local][c_lane >> 1u] = acc;
+    vq_sync();
+    if (c_lane == 0u && row < M) {
+        z_d[(U64)slot_idx * M + row] = red[r_local][0] + red[r_local][1];
+    }
+}

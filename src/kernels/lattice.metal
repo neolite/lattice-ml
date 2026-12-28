@@ -9530,3 +9530,152 @@ kernel void majorana_vq8du8_gemv_dn_top8_b_f32(
         z_d[size_t(slot_idx) * p.M + row] = red[r_local][0] + red[r_local][1] + red[r_local][2] + red[r_local][3];
     }
 }
+
+// Mode 4: VQ8D-11b-sgn Gate+Up (half4[2048] = 1024 x 8D = 16 KB SRAM, 1.500 bpw)
+// Grid: (N_FF >> 4, top_k * 2, B), TG: 64 threads = 16 r_local x 4 c_lane (4 x 32w = 128w exact!)
+kernel void majorana_vq8d11b_gemv_gu_top8_b_f32(
+    device const uint32_t* w_g [[buffer(0)]],
+    device const uint32_t* h_g [[buffer(1)]],
+    device const half* s_g [[buffer(2)]],
+    device const uint32_t* w_u [[buffer(3)]],
+    device const uint32_t* h_u [[buffer(4)]],
+    device const half* s_u [[buffer(5)]],
+    device const half4* lut_in [[buffer(6)]], // [2048] = 1024 * 2 half4 (16 KB)
+    device const uint* router_ids [[buffer(7)]],
+    device const float* x_rot_g [[buffer(8)]],
+    device const float* x_rot_u [[buffer(9)]],
+    device float* z_g [[buffer(10)]],
+    device float* z_u [[buffer(11)]],
+    constant MajoranaMoeGemvParams& p [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half4 sm_lut[2048];
+    for (uint j = 0u; j < 32u; ++j) sm_lut[tid + j * 64u] = lut_in[tid + j * 64u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tr = tgid.x;
+    const uint is_up = (tgid.y >= p.top_k) ? 1u : 0u;
+    const uint k_slot = is_up ? (tgid.y - p.top_k) : tgid.y;
+    const uint b = tgid.z;
+    if (b >= p.B || k_slot >= p.top_k) return;
+
+    const uint r_local = tid & 15u;
+    const uint c_lane  = tid >> 4u; // 0..3 -> 4 lanes * 32w = 128w
+    const uint row     = tr * 16u + r_local;
+    const uint slot_idx = b * p.top_k + k_slot;
+    const uint eid     = router_ids[slot_idx];
+
+    const uint n_tiles = p.M >> 4u;
+    const uint k32     = p.N >> 5u;
+    const uint k128    = p.N >> 7u;
+
+    const size_t tile_idx = size_t(eid) * n_tiles + tr;
+    device const uint32_t* w_tile = (is_up ? w_u : w_g) + tile_idx * k32 * 16u;
+    device const uint32_t* h_tile = (is_up ? h_u : h_g) + tile_idx * (k128 * 2u) * 16u;
+    device const half*     s_tile = (is_up ? s_u : s_g) + tile_idx * k128 * 16u;
+    device const float4*   x_row  = reinterpret_cast<device const float4*>((is_up ? x_rot_u : x_rot_g) + size_t(slot_idx) * p.N);
+
+    float acc = 0.0f;
+    for (uint blk = 0u; blk < k128; ++blk) {
+        const uint w_idx = blk * 4u + c_lane;
+        const uint32_t pack = w_tile[w_idx * 16u + r_local];
+        const uint32_t hi32 = h_tile[(blk * 2u + (c_lane >> 1u)) * 16u + r_local];
+        const uint32_t hi   = (hi32 >> ((c_lane & 1u) * 16u)) & 0xFFFFu;
+        const half sc       = s_tile[blk * 16u + r_local];
+        const uint x_base   = w_idx * 8u;
+
+        const uint i0 = (((pack       ) & 0xFFu) | ((hi & 0x0003u) << 8u)) * 2u;
+        const uint i1 = (((pack >>  8u) & 0xFFu) | ((hi & 0x0030u) << 4u)) * 2u;
+        const uint i2 = (((pack >> 16u) & 0xFFu) | ((hi & 0x0300u)      )) * 2u;
+        const uint i3 = (((pack >> 24u) & 0xFFu) | ((hi & 0x3000u) >> 4u)) * 2u;
+        half d0 = dot(half4(x_row[x_base + 0u]), sm_lut[i0]) + dot(half4(x_row[x_base + 1u]), sm_lut[i0 + 1u]);
+        half d1 = dot(half4(x_row[x_base + 2u]), sm_lut[i1]) + dot(half4(x_row[x_base + 3u]), sm_lut[i1 + 1u]);
+        half d2 = dot(half4(x_row[x_base + 4u]), sm_lut[i2]) + dot(half4(x_row[x_base + 5u]), sm_lut[i2 + 1u]);
+        half d3 = dot(half4(x_row[x_base + 6u]), sm_lut[i3]) + dot(half4(x_row[x_base + 7u]), sm_lut[i3 + 1u]);
+        half hsum = select(d0, -d0, (hi & 0x0004u) != 0u)
+                  + select(d1, -d1, (hi & 0x0040u) != 0u)
+                  + select(d2, -d2, (hi & 0x0400u) != 0u)
+                  + select(d3, -d3, (hi & 0x4000u) != 0u);
+        acc += float(hsum) * float(sc);
+    }
+
+    threadgroup float red[16][5];
+    red[r_local][c_lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (c_lane == 0u && row < p.M) {
+        float total = red[r_local][0] + red[r_local][1] + red[r_local][2] + red[r_local][3];
+        device float* z_dst = is_up ? z_u : z_g;
+        z_dst[size_t(slot_idx) * p.M + row] = total;
+    }
+}
+
+// Mode 4: VQ8D-11b-sgn Down (TG: 64 threads = 16 r_local x 4 c_lane)
+kernel void majorana_vq8d11b_gemv_dn_top8_b_f32(
+    device const uint32_t* w_d [[buffer(0)]],
+    device const uint32_t* h_d [[buffer(1)]],
+    device const half* s_d [[buffer(2)]],
+    device const half4* lut_in [[buffer(3)]], // [2048]
+    device const uint* router_ids [[buffer(4)]],
+    device const float* h_rot [[buffer(5)]],
+    device float* z_d [[buffer(6)]],
+    constant MajoranaMoeGemvParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half4 sm_lut[2048];
+    for (uint j = 0u; j < 32u; ++j) sm_lut[tid + j * 64u] = lut_in[tid + j * 64u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tr = tgid.x;
+    const uint k_slot = tgid.y;
+    const uint b = tgid.z;
+    if (b >= p.B || k_slot >= p.top_k) return;
+
+    const uint r_local = tid & 15u;
+    const uint c_lane  = tid >> 4u;
+    const uint row     = tr * 16u + r_local;
+    const uint slot_idx = b * p.top_k + k_slot;
+    const uint eid     = router_ids[slot_idx];
+
+    const uint n_tiles = p.M >> 4u;
+    const uint k32     = p.N >> 5u;
+    const uint k128    = p.N >> 7u;
+
+    const size_t tile_idx = size_t(eid) * n_tiles + tr;
+    device const uint32_t* w_tile = w_d + tile_idx * k32 * 16u;
+    device const uint32_t* h_tile = h_d + tile_idx * (k128 * 2u) * 16u;
+    device const half*     s_tile = s_d + tile_idx * k128 * 16u;
+    device const float4*   x_row  = reinterpret_cast<device const float4*>(h_rot + size_t(slot_idx) * p.N);
+
+    float acc = 0.0f;
+    for (uint blk = 0u; blk < k128; ++blk) {
+        const uint w_idx = blk * 4u + c_lane;
+        const uint32_t pack = w_tile[w_idx * 16u + r_local];
+        const uint32_t hi32 = h_tile[(blk * 2u + (c_lane >> 1u)) * 16u + r_local];
+        const uint32_t hi   = (hi32 >> ((c_lane & 1u) * 16u)) & 0xFFFFu;
+        const half sc       = s_tile[blk * 16u + r_local];
+        const uint x_base   = w_idx * 8u;
+
+        const uint i0 = (((pack       ) & 0xFFu) | ((hi & 0x0003u) << 8u)) * 2u;
+        const uint i1 = (((pack >>  8u) & 0xFFu) | ((hi & 0x0030u) << 4u)) * 2u;
+        const uint i2 = (((pack >> 16u) & 0xFFu) | ((hi & 0x0300u)      )) * 2u;
+        const uint i3 = (((pack >> 24u) & 0xFFu) | ((hi & 0x3000u) >> 4u)) * 2u;
+        half d0 = dot(half4(x_row[x_base + 0u]), sm_lut[i0]) + dot(half4(x_row[x_base + 1u]), sm_lut[i0 + 1u]);
+        half d1 = dot(half4(x_row[x_base + 2u]), sm_lut[i1]) + dot(half4(x_row[x_base + 3u]), sm_lut[i1 + 1u]);
+        half d2 = dot(half4(x_row[x_base + 4u]), sm_lut[i2]) + dot(half4(x_row[x_base + 5u]), sm_lut[i2 + 1u]);
+        half d3 = dot(half4(x_row[x_base + 6u]), sm_lut[i3]) + dot(half4(x_row[x_base + 7u]), sm_lut[i3 + 1u]);
+        half hsum = select(d0, -d0, (hi & 0x0004u) != 0u)
+                  + select(d1, -d1, (hi & 0x0040u) != 0u)
+                  + select(d2, -d2, (hi & 0x0400u) != 0u)
+                  + select(d3, -d3, (hi & 0x4000u) != 0u);
+        acc += float(hsum) * float(sc);
+    }
+
+    threadgroup float red[16][5];
+    red[r_local][c_lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (c_lane == 0u && row < p.M) {
+        z_d[size_t(slot_idx) * p.M + row] = red[r_local][0] + red[r_local][1] + red[r_local][2] + red[r_local][3];
+    }
+}

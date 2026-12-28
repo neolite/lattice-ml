@@ -1215,13 +1215,13 @@ pub const MajoranaState = struct {
                         const mode: u32 = if (is_vq2h) std.mem.readInt(u32, hdr[4..8], .little) else 0;
                         const lut_bytes: usize = if (is_vq2h) std.mem.readInt(u32, hdr[8..12], .little) else 0;
                         const data_off: usize = if (is_vq2h) (16 + lut_bytes) else 0;
-                        const w_sz: usize = if (mode == 3)
+                        const w_sz: usize = if (mode == 3 or mode == 4)
                             (n_exp * INTER * (HIDDEN / 32) * 4)
                         else
                             (n_exp * INTER * (HIDDEN / 16) * 4);
                         const h_sz: usize = if (mode == 1)
                             (n_exp * INTER * (HIDDEN / 128) * 4)
-                        else if (mode == 2)
+                        else if (mode == 2 or mode == 4)
                             (n_exp * INTER * (HIDDEN / 128) * 8)
                         else
                             0;
